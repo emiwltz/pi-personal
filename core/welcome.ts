@@ -21,12 +21,13 @@ import * as screen from "./screen.ts";
 const STEPS = ["This machine", "A model", "Your agent", "Reach it", "Stay alive"];
 const look = () => screen.look();
 let numbered = true; // "2/5" beside a step's title: in the whole guide, not in the menu
-/** A step begins: its diamond and its title, then everything it says carries the line in the margin. */
-function begin(n: number): void {
+/** A step begins: its diamond and its title, then everything it says carries the line in the margin. A title of its
+ * own (the closing block) has no number. */
+function begin(n: number | string): void {
 	const l = look();
 	ask.margin("");
 	say("");
-	say(`  ${screen.yours(l, "◆")}  ${screen.bright(l, STEPS[n - 1], true)}${numbered ? `  ${screen.faint(l, `${n}/${STEPS.length}`)}` : ""}`);
+	say(`  ${screen.yours(l, "◆")}  ${screen.bright(l, typeof n === "string" ? n : STEPS[n - 1], true)}${numbered && typeof n === "number" ? `  ${screen.faint(l, `${n}/${STEPS.length}`)}` : ""}`);
 	ask.margin(`  ${screen.line(l, "│")}`);
 }
 /** A step ends: what it settled, on one line. */
@@ -472,12 +473,57 @@ async function stay(name: string): Promise<boolean> {
 	return on;
 }
 
+/**
+ * After the steps, when extensions ship with Pi-Personal: what it can do, one line each. Those suggested and still off
+ * are offered together (Enter turns them on, by the code of `pp ext on`); the others are for later. The agent restarts
+ * once if what pi loads changed; a channel alone just starts.
+ */
+async function abilities(name: string): Promise<void> {
+	if (!agents.kit().length) return;
+	const ext = await import("./extensions.ts");
+	const l = look();
+	begin("What it can do");
+	const rows = (await ext.list(agents.load(name))).filter((x) => x.kind === "shipped");
+	for (const x of rows) say(`  ${x.on ? screen.alive(l, "●") : screen.second(l, "○")} ${x.name}  ${screen.second(l, x.description ?? "")}`);
+	const offered = rows.filter((x) => x.suggested && !x.on);
+	const on = rows.filter((x) => x.on).map((x) => x.name);
+	if (offered.length) {
+		const names = offered.map((x) => x.name).join(", ");
+		const yes = await ask.choose(`Turn on ${names}?`, [
+			{ label: `Yes, turn on: ${names}`, value: true },
+			{ label: "Later", value: false, note: `${COMMAND} setup again, any time` },
+		]);
+		let restart = false;
+		let channel = false;
+		for (const x of yes ? offered : []) {
+			try {
+				// A failed check runs the extension's own setup here, at a terminal: the terminal is its for that time.
+				const r = await handOver(() => ext.turnOn(agents.load(name), x.name, ask.interactive()));
+				(r.ok ? ask.ok : ask.fail)(r.said[0]);
+				for (const line of r.said.slice(1)) hint(line.trim());
+				if (r.ok) on.push(x.name);
+				restart ||= r.pi;
+				channel ||= r.channel;
+			} catch (err) {
+				ask.fail(`${x.name} stays off: ${(err as Error).message}`);
+			}
+		}
+		if (restart) {
+			const r = await waiting(`Restarting ${name} with ${on.join(", ")}`, () => control.restartAgent(name, "extensions turned on by the guide", () => {}));
+			if (!r.later && r.ready === false) ask.fail(`${name} did not get ready: ${r.trouble}`);
+		} else if (channel) control.up(name);
+	}
+	hint(`Any of them, any time: ${COMMAND} ext on <name>, or Extensions in ${COMMAND}.`);
+	end(on.length ? `on: ${on.join(", ")}` : offered.length ? `none on yet: ${COMMAND} setup offers them again` : "none on yet", on.length > 0);
+}
+
 /** One part of the guide again, for one agent: its channels, its model (or the provider), or coming back by itself.
  * The guide's menu runs it, and so does the home screen's Settings. */
-export async function change(what: "reach" | "model" | "stay", name: string): Promise<void> {
+export async function change(what: "reach" | "model" | "stay" | "abilities", name: string): Promise<void> {
 	numbered = false;
 	try {
 		if (what === "reach") await reach(name);
+		if (what === "abilities") await abilities(name);
 		if (what === "stay") await stay(name);
 		if (what === "model") {
 			const a = agents.load(name);
@@ -499,7 +545,7 @@ export async function change(what: "reach" | "model" | "stay", name: string): Pr
 async function menu(): Promise<number | undefined> {
 	const names = agents.list();
 	const name = names.length > 1 ? await ask.choose("Which agent?", names.map((n) => ({ label: n, value: n }))) : names[0];
-	type Doing = "reach" | "model" | "stay" | "all" | "quit";
+	type Doing = "reach" | "model" | "stay" | "abilities" | "all" | "quit";
 	for (;;) {
 		ask.margin("");
 		say("");
@@ -507,6 +553,7 @@ async function menu(): Promise<number | undefined> {
 			{ label: "Talk to it from my phone", value: "reach", note: "a channel: Telegram" },
 			{ label: "Its model, or the provider", value: "model" },
 			{ label: "Coming back by itself", value: "stay", note: "after a stop, after a restart of the machine" },
+			...(agents.kit().length ? [{ label: "What it can do", value: "abilities" as const, note: "the extensions that ship with it" }] : []),
 			{ label: "The whole guide again", value: "all" },
 			{ label: "Nothing", value: "quit" },
 		]);
@@ -546,6 +593,7 @@ export async function setup(version: string): Promise<number> {
 		const ok = await hello(name, made.created);
 		const channels = await reach(name);
 		await stay(name);
+		await abilities(name);
 		// What now: the one thing to do first, then the rest.
 		say("");
 		say(

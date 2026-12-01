@@ -1,13 +1,15 @@
 // An agent's extensions, as pi itself sees them: the extensions in its folder (.pi/extensions/), the pi packages it or
-// every agent has, and the skills. Pi-Personal keeps no list of its own: pi's resolver says what there is and what is
-// on, and turning one off or on writes what `pi config` writes, with pi's own settings writer. Adding, removing and
-// updating run pi's own package commands. The home screen (`pp`) and `pp ext` share these functions.
-import { spawn } from "node:child_process";
+// every agent has, and the skills; and the extensions that ship with Pi-Personal (kit/), on or off. Pi-Personal keeps
+// no list of its own: pi's resolver says what there is and what is on, and turning one off or on writes what `pi
+// config` writes, with pi's own settings writer. Adding, removing and updating run pi's own package commands. A shipped
+// extension is on where it is plugged: its folder as a pi package of the agent, its channel in pi-personal.json. The
+// home screen (`pp`), `pp ext`, `pp remote ... ext` and the guide share these functions.
+import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type AgentRecord, preparePi } from "./agents.ts";
-import { piDir } from "./paths.ts";
-import { piCli } from "./runner.ts";
+import { type Agent, type AgentRecord, editSettings, kit, preparePi, readSettings, type Shipped, turnOn as plugChannel } from "./agents.ts";
+import { piDir, realOr } from "./paths.ts";
+import { extProgram, piCli, programCheck } from "./runner.ts";
 
 type Kind = "extensions" | "skills";
 /** One thing pi loads, as its resolver reports it. */
@@ -19,7 +21,7 @@ interface Resource {
 }
 export interface Extension {
 	name: string;
-	kind: "extension" | "package" | "skill";
+	kind: "shipped" | "extension" | "package" | "skill";
 	every: boolean; // for every agent of this machine (Pi-Personal's pi settings); else this agent's folder only
 	on: boolean;
 	source?: string; // a package's, as pi's settings name it
@@ -27,6 +29,11 @@ export interface Extension {
 	description?: string;
 	path: string;
 	resources: Resource[];
+	// a shipped extension's: what it needs, whether the guide offers it first, and its parts, each on or off
+	needs?: string[];
+	suggested?: boolean;
+	pi?: { on: boolean };
+	channel?: { on: boolean; own?: boolean }; // own: the person's own program under that name, not the shipped one
 }
 
 async function pi(agent: AgentRecord) {
@@ -57,10 +64,14 @@ export async function list(agent: AgentRecord): Promise<Extension[]> {
 	const { packages } = await pi(agent);
 	const resolved = await packages.resolve(async () => "skip"); // nothing missing is installed by looking
 	const rows = new Map<string, Extension>();
+	// A shipped extension's pi part is the package whose folder is its folder (pi keeps the path relative to its settings).
+	const shipped = kit();
+	const kitDirs = new Map(shipped.map((k) => [realOr(k.dir), k.name]));
 	for (const type of ["extensions", "skills"] as const)
 		for (const r of resolved[type] as Omit<Resource, "type">[]) {
 			const m = r.metadata;
-			const key = m.origin === "package" ? `${m.scope}:${m.source}` : r.path;
+			const ours = m.origin === "package" && m.packageRoot ? kitDirs.get(realOr(m.packageRoot)) : undefined;
+			const key = ours ? `kit:${ours}` : m.origin === "package" ? `${m.scope}:${m.source}` : r.path;
 			let x = rows.get(key);
 			if (!x) {
 				if (m.origin === "package") {
@@ -77,8 +88,117 @@ export async function list(agent: AgentRecord): Promise<Extension[]> {
 			x.resources.push({ ...r, type });
 			x.on ||= r.enabled;
 		}
-	const order = { package: 0, extension: 1, skill: 2 };
-	return [...rows.values()].sort((a, b) => order[a.kind] - order[b.kind] || a.name.localeCompare(b.name));
+	let settings: ReturnType<typeof readSettings> = {};
+	try {
+		settings = readSettings(agent.folder);
+	} catch {} // a broken settings file is said by status and doctor; its channels count as off here
+	const kitRows = shipped.map((k): Extension => {
+		const plugged = rows.get(`kit:${k.name}`);
+		rows.delete(`kit:${k.name}`);
+		const ch = settings.channels?.[k.name];
+		const parts = { ...(k.pi ? { pi: { on: !!plugged?.on } } : {}), ...(k.channel ? { channel: ch?.command ? { on: false, own: true } : { on: !!ch && ch.enabled !== false } } : {}) };
+		const on = (k.pi || k.channel) && (!parts.pi || parts.pi.on) && (!parts.channel || parts.channel.on);
+		return { name: k.name, kind: "shipped", every: plugged?.every ?? false, on, description: k.description, path: k.dir, resources: plugged?.resources ?? [], needs: k.needs, suggested: k.suggested, ...parts };
+	});
+	const order = { shipped: 0, package: 1, extension: 2, skill: 3 };
+	return [...kitRows, ...rows.values()].sort((a, b) => order[a.kind] - order[b.kind] || a.name.localeCompare(b.name));
+}
+
+/** A channel of that name with a command of the person's own is theirs: never checked, plugged or unplugged here. */
+const OWN = (name: string) => `${name} is a channel of your own here, with its own command: the one that ships cannot take its place while it is there`;
+
+/** The kit's identity card of a shipped row. */
+const cardOf = (x: Extension): Shipped => {
+	const k = kit().find((y) => y.name === x.name);
+	if (!k) throw new Error(`${x.name} no longer ships with this installation`);
+	return k;
+};
+
+/**
+ * Turn a shipped extension on, and first what it needs (depth first, each once). Every one is checked before anything
+ * changes (its program's `check`; at a terminal, a failed check runs its `setup`, then checks again): one that fails
+ * leaves everything as it was, and says what to do. Then each is plugged: its folder as a pi package for this agent
+ * (pi's own `install -l`), its channel turned on in pi-personal.json; one pi cannot add stops there, and those before
+ * it stay on and are said. Applying it (a restart, a channel started) is the caller's, even when `ok` is false: `pi`
+ * says the agent must restart to load it, `channel` that a channel changed.
+ */
+export async function turnOn(agent: Agent, name: string, setup = false): Promise<{ ok: boolean; said: string[]; pi: boolean; channel: boolean }> {
+	const all = (await list(agent)).filter((x) => x.kind === "shipped");
+	const turning: { x: Extension; by?: string }[] = [];
+	const seen = new Set<string>();
+	const visit = (n: string, by?: string) => {
+		if (seen.has(n)) return; // also ends a loop of needs
+		seen.add(n);
+		const x = all.find((y) => y.name === n);
+		if (!x) throw new Error(`${by} needs ${n}, which does not ship with this installation`);
+		if (x.channel?.own) throw new Error(OWN(n));
+		for (const m of x.needs ?? []) visit(m, n);
+		if (!x.on) turning.push({ x, by });
+	};
+	visit(name);
+	const main = all.find((y) => y.name === name)!;
+	if (!turning.length) return { ok: true, said: [`${name} is already on: ${main.description}`], pi: false, channel: false };
+	const notes: string[] = [];
+	for (const { x } of turning) {
+		const program = () => extProgram(agent, cardOf(x));
+		let p = program();
+		if (!p) continue;
+		let r = programCheck(p);
+		if (!r.ok && setup) {
+			spawnSync(p.command, [...p.args, "setup"], { stdio: "inherit", cwd: p.cwd, env: p.env });
+			p = program()!;
+			r = programCheck(p);
+		}
+		if (!r.ok) {
+			const fails = r.lines.filter((l) => l.level === "FAIL").map((l) => `  ${l.text}`);
+			return { ok: false, said: [`${x.name} stays off${x.name === name ? "" : ` (${name} needs it)`}; nothing was changed:`, ...(fails.length ? fails : [`  ${r.error}`])], pi: false, channel: false };
+		}
+		notes.push(...r.lines.filter((l) => l.level === "note").map((l) => `  ${l.text}`));
+	}
+	let pi = false;
+	let channel = false;
+	const plugged: string[] = [];
+	for (const { x } of turning) {
+		if (x.pi && !x.pi.on) {
+			const r = await add(agent, x.path, false, true);
+			// Those plugged before stay on, and are said: the caller applies them (a restart, a channel started).
+			if (!r.ok) return { ok: false, said: [`pi could not add ${x.name}: ${r.said.split("\n").pop() || "it did not say why"}`, ...plugged.map((n) => `  ${n} is on now, though`)], pi, channel };
+			pi = true;
+		}
+		if (x.channel && !x.channel.on) {
+			plugChannel(agent.folder, x.name);
+			channel = true;
+		}
+		plugged.push(x.name);
+	}
+	const first = turning.filter(({ x }) => x.name !== name).map(({ x, by }) => `  first ${x.name}: ${by} needs it`);
+	return { ok: true, said: [`${name} is on: ${main.description}`, ...first, ...notes], pi, channel };
+}
+
+/**
+ * Turn a shipped extension off: exactly what `turnOn` plugged, and nothing else (its files, its secrets, its state and
+ * its channel's settings stay). Refused while another extension that is on needs it, and from the very channel it is
+ * (`from`): that channel would cut its own answer.
+ */
+export async function turnOff(agent: Agent, name: string, from?: string): Promise<{ said: string[]; pi: boolean; channel: boolean }> {
+	const all = (await list(agent)).filter((x) => x.kind === "shipped");
+	const x = all.find((y) => y.name === name)!;
+	if (x.channel?.own) throw new Error(OWN(name));
+	const lit = (y: Extension) => y.pi?.on || y.channel?.on;
+	const users = all.filter((y) => y.name !== name && lit(y) && y.needs?.includes(name)).map((y) => y.name);
+	if (users.length) throw new Error(`${users.join(" and ")} need${users.length > 1 ? "" : "s"} ${name}: turn ${users.join(" and ")} off first`);
+	if (from === name && x.channel?.on) throw new Error(`${name} is the channel you are writing from: turn it off from another channel, or at the machine`);
+	if (!lit(x)) return { said: [`${name} is already off`], pi: false, channel: false };
+	if (x.pi?.on) {
+		const r = await remove(agent, x, true);
+		if (!r.ok) throw new Error(`pi could not remove ${x.name}: ${r.said.split("\n").pop() || "it did not say why"}`);
+	}
+	if (x.channel?.on)
+		editSettings(agent.folder, (s) => {
+			const ch = s.channels?.[name];
+			if (ch) ch.enabled = false;
+		});
+	return { said: [`${name} is off; what it keeps stays, for when it is on again`], pi: !!x.pi?.on, channel: !!x.channel?.on };
 }
 
 /**

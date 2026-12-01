@@ -1,4 +1,5 @@
-// Install, run, uninstall: no Pi-Personal process or service remains, and the agent's folder is kept.
+// Install, run, update (with a kit/ of shipped extensions), uninstall: no Pi-Personal process or service remains, and
+// the agent's folder is kept.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -37,6 +38,14 @@ test("install.sh, doctor, service, uninstall", async () => {
 	assert.match(doctor.stdout, new RegExp(`ok\\s+pi ${pinned.replace(/\./g, "\\.")}\\s`));
 	assert.match(doctor.stdout, /ok\s+Herdr Core/);
 	assert.match(doctor.stdout, /ok\s+agent main: model fake\/echo-1: credentials ready/);
+	// The extensions that ship with Pi-Personal come with it: an update from a source with a kit/ brings it.
+	assert.ok(!fs.existsSync(path.join(dest, "kit", "example")));
+	const src = path.join(t.dir, "src");
+	for (const f of ["core", "channels", "docs", "package.json", "package-lock.json", "README.md", "LICENSE", "install.sh"]) fs.cpSync(path.join(ROOT, f), path.join(src, f), { recursive: true });
+	fs.cpSync(path.join(ROOT, "test", "kit", "example"), path.join(src, "kit", "example"), { recursive: true });
+	const updated = await run(command, ["update"], { env: { ...env, PI_PERSONAL_SOURCE: src }, timeout: 300_000 });
+	assert.match(updated.stdout, /restarted main/);
+	assert.match((await p("ext", "main")).stdout, /^off {2}example {2}An example/m);
 	const mac = process.platform === "darwin";
 	assert.match((await p("service", "install")).stdout, mac ? /installed .*local\.pi-personal\.up\.plist/ : /installed .*pi-personal\.timer/);
 	const unit = mac ? path.join(userHome, "Library", "LaunchAgents", "local.pi-personal.up.plist") : path.join(t.dir, "config", "systemd", "user", "pi-personal.service");

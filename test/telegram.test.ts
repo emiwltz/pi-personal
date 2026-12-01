@@ -423,7 +423,8 @@ test("each command from the owner is obeyed and never reaches the agent; other t
 	assert.equal(await replyTo(dm(OWNER, { text: "/status" })), "📊 main is idle\nModel: fake/echo-1\nTelegram: running");
 	assert.match(await replyTo(dm(OWNER, { text: "/model@pi_personal_test_bot" })), /^🧠 Model: fake\/echo-1\nTap to change it:$/);
 	assert.match(await replyTo(dm(OWNER, { text: "/thinking" })), /^💭 Thinking: not set \(/);
-	assert.match(await replyTo(dm(OWNER, { text: "/kit list" })), /^⚠️ no kit is installed with this Pi-Personal/);
+	assert.match(await replyTo(dm(OWNER, { text: "/ext" })), /^🧰 Extensions \(\/ext on name, \/ext off name\)\n/);
+	assert.match(await replyTo(dm(OWNER, { text: "/ext on nothing-of-that-name" })), /^⚠️ main has no extension "nothing-of-that-name"/);
 	const stop = dm(OWNER, { text: "/stop" });
 	assert.equal(await replyTo(stop), "⏹ Nothing was running");
 	const control = JSON.parse(fs.readFileSync(path.join(P(), "taken", `tg-${stop}.json`), "utf8"));
@@ -445,7 +446,7 @@ test("the owner's chat shows the commands as Telegram's menu; guests get none", 
 	assert.deepEqual(shown.at(-1)!.scope, { type: "chat", chat_id: OWNER }, "for the owner's chat only, never the default scope");
 	assert.deepEqual(
 		shown.at(-1)!.commands!.map((c) => c.command),
-		["stop", "new", "status", "model", "thinking", "restart", "login", "secret", "help"],
+		["stop", "new", "status", "model", "thinking", "restart", "ext", "login", "secret", "help"],
 	);
 });
 
@@ -622,31 +623,27 @@ test("a question's option tapped by the owner answers it, once", async () => {
 });
 
 test("an owner's command that runs too long is stopped: the chat goes on and it ran once", async () => {
-	// An installation with a kit whose "slow" never ends, given to the channel as the command Pi-Personal gives it.
-	const inst = path.join(t.dir, "inst");
-	fs.mkdirSync(path.join(inst, "kit"), { recursive: true });
-	fs.cpSync(path.join(ROOT, "core"), path.join(inst, "core"), { recursive: true });
-	fs.copyFileSync(path.join(ROOT, "package.json"), path.join(inst, "package.json"));
-	for (const d of ["node_modules", "channels", "docs"]) fs.symlinkSync(path.join(ROOT, d), path.join(inst, d));
-	const runs = path.join(t.dir, "kit-runs");
+	// A command of Pi-Personal that never ends, given to the channel in place of the one Pi-Personal gives it.
+	const runs = path.join(t.dir, "remote-runs");
+	const slowly = path.join(t.dir, "remote.mjs");
 	fs.writeFileSync(
-		path.join(inst, "kit", "kit.ts"),
-		`import * as fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(runs)}, JSON.stringify({ pid: process.pid, args: process.argv.slice(2) }) + "\\n");\nif (process.argv[2] === "slow") setTimeout(() => {}, 600_000);\nelse console.log("kit says " + process.argv.slice(2).join(" "));\n`,
+		slowly,
+		`import * as fs from "node:fs";\nconst args = process.argv.slice(2);\nfs.appendFileSync(${JSON.stringify(runs)}, JSON.stringify({ pid: process.pid, args }) + "\\n");\nif (args.at(-1) === "slow") setTimeout(() => {}, 600_000);\nelse console.log("it says " + args.join(" "));\n`,
 	);
-	const remote = [process.execPath, path.join(inst, "core", "cli.ts"), "--home", t.home, "remote", "main", "--"];
+	const remote = [process.execPath, slowly];
 	const file = path.join(folder(), "pi-personal.json");
 	const settings = JSON.parse(fs.readFileSync(file, "utf8"));
 	settings.channels.telegram.command = ["env", `PI_PERSONAL_REMOTE=${JSON.stringify(remote)}`, process.execPath, path.join(ROOT, "channels", "telegram", "telegram.ts")];
 	fs.writeFileSync(file, JSON.stringify(settings, null, 2));
 	assert.equal((await t.cli("restart", "main")).code, 0);
-	assert.equal(await replyTo(dm(OWNER, { text: "/kit hello" })), "🧰 Kit says hello");
+	assert.equal(await replyTo(dm(OWNER, { text: "/ext on hello" })), "🧰 It says ext on hello");
 	const began = Date.now();
-	const slow = dm(OWNER, { text: "/kit slow" });
-	tg.push({ from: { id: GUEST, first_name: "Guest" }, chat: { id: GUEST, type: "private" }, text: "while the kit runs" });
+	const slow = dm(OWNER, { text: "/ext on slow" });
+	tg.push({ from: { id: GUEST, first_name: "Guest" }, chat: { id: GUEST, type: "private" }, text: "while it runs" });
 	assert.equal(await replyTo(slow, 160_000), "⚠️ It took more than 120 s and was stopped.");
 	assert.ok(Date.now() - began < 150_000);
-	await until(() => tg.sent.some((s) => s.text === "echo: while the kit runs"), 60_000);
-	const slowRuns = fs.readFileSync(runs, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.args[0] === "slow");
+	await until(() => tg.sent.some((s) => s.text === "echo: while it runs"), 60_000);
+	const slowRuns = fs.readFileSync(runs, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((r) => r.args.at(-1) === "slow");
 	assert.equal(slowRuns.length, 1);
 	// Stopped with it: gone, or a zombie its new parent has not reaped yet.
 	const { execFileSync } = await import("node:child_process");

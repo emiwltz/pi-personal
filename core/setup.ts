@@ -8,7 +8,7 @@ import * as control from "./control.ts";
 import * as herdr from "./herdr.ts";
 import { COMMAND, ENV, PRODUCT, SETTINGS_FILE, SLUG } from "./name.ts";
 import { home, piDir, ROOT } from "./paths.ts";
-import { channelProgram, checkExtension, checkModel, foundExtensions, piCli, piPackage } from "./runner.ts";
+import { channelProgram, checkExtension, checkModel, foundExtensions, piCli, piPackage, programCheck } from "./runner.ts";
 
 const NODE_MIN = "22.19.0";
 
@@ -257,11 +257,9 @@ export async function doctor(): Promise<Check[]> {
 				add("warn", `agent ${name}: channel ${ch.name}`, `your own program (${ch.command.join(" ")}); if it has a check: ${COMMAND} channel ${name} ${ch.name} check`);
 				continue;
 			}
-			const p = channelProgram(agent, ch.name);
-			const r = spawnSync(p.command, [...p.args, "check"], { cwd: p.cwd, env: p.env, encoding: "utf8", timeout: 20_000 });
-			const lines = (r.stdout ?? "").split("\n").map((l) => /^(ok|note|FAIL)\s+(.*)$/.exec(l.trim())).filter((m): m is RegExpExecArray => !!m);
-			for (const [, level, text] of lines) add(level === "ok" ? true : level === "note" ? "warn" : false, `agent ${name}: channel ${ch.name}: ${text}`);
-			if (!lines.length) add(r.status === 0, `agent ${name}: channel ${ch.name}`, r.status === 0 ? "checked" : `its check failed (${r.error?.message ?? `exit code ${r.status}`})`);
+			const r = programCheck(channelProgram(agent, ch.name));
+			for (const { level, text } of r.lines) add(level === "ok" ? true : level === "note" ? "warn" : false, `agent ${name}: channel ${ch.name}: ${text}`);
+			if (!r.lines.length) add(!r.error, `agent ${name}: channel ${ch.name}`, r.error ?? "checked");
 		}
 		try {
 			const s = control.status(name);

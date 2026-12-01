@@ -194,7 +194,7 @@ test("on the bridge alone, what fails is worked out again at each start: the eve
 	assert.match(s.safeMode.reason, /^failing to load: bad2; /);
 });
 
-test("a tool of the broken extension is callable again after it is fixed and the agent restarted (pi keeps removed tools off by itself)", async () => {
+test("a tool of the broken extension is callable again after it is fixed and the agent restarted (pi keeps removed tools off by itself); safe mode gives back at once the tools of the extensions it keeps", async () => {
 	extensions({ flip: PING });
 	let from = port.end(P());
 	await t.cli("restart", "main");
@@ -205,28 +205,32 @@ test("a tool of the broken extension is callable again after it is fixed and the
 	const seen = toolMarks().length; // the tests above wrote some of their own
 	const marks = () => toolMarks().slice(seen);
 
-	// Broken: safe mode, and pi records that the tool was removed at the first request.
-	extensions({ flip: BROKEN });
+	// Broken: safe mode, and pi records that the tool was removed at the first request. `good` is back, and kept by safe
+	// mode: its tool, noted since the tests above removed it, is on again at once.
+	extensions({ flip: BROKEN, good: GOOD });
 	from = port.end(P());
 	await t.cli("restart", "main");
-	await t.waitEvent("main", from, (e) => e.type === "started" && !e.channel && Array.isArray(e.safeMode), 60_000);
-	assert.ok(!(await ask("in safe mode")).request.tools.includes("flip_ping"));
-	assert.deepEqual(marks(), [{ type: "pi-personal.tools-off", names: ["flip_ping"] }]);
+	const started = await t.waitEvent("main", from, (e) => e.type === "started" && !e.channel && Array.isArray(e.safeMode), 60_000);
+	assert.deepEqual(started.safeMode, ["flip"]);
+	const safe = await ask("in safe mode");
+	assert.ok(!safe.request.tools.includes("flip_ping"));
+	assert.ok(safe.request.tools.includes("good_who"), JSON.stringify(safe.request.tools));
+	assert.deepEqual(marks(), [{ type: "pi-personal.tools-off", names: ["good_who", "flip_ping"] }, { type: "pi-personal.tools-off", names: ["flip_ping"] }]);
 
-	// Fixed and restarted: the tool is declared and runs again, and the entry is closed after the first run.
-	extensions({ flip: PING });
+	// Fixed and restarted: the tool is declared and runs again, and the note is closed after the first run.
+	extensions({ flip: PING, good: GOOD });
 	from = port.end(P());
 	await t.cli("restart", "main");
 	await t.waitEvent("main", from, (e) => e.type === "started" && !e.channel && e.safeMode === null, 60_000);
 	const after = await ask("call: flip_ping {} ");
 	assert.ok(after.request.tools.includes("flip_ping"), JSON.stringify(after.request.tools));
 	assert.equal(after.said, "done: pong");
-	assert.deepEqual(marks(), [{ type: "pi-personal.tools-off", names: ["flip_ping"] }, { type: "pi-personal.tools-on" }]);
+	assert.deepEqual(marks().slice(2), [{ type: "pi-personal.tools-on" }]);
 	// And it stays: pi recorded it as added again.
 	from = port.end(P());
 	await t.cli("restart", "main");
 	await t.waitEvent("main", from, (e) => e.type === "started" && !e.channel && e.safeMode === null, 60_000);
 	assert.ok((await ask("one more start")).request.tools.includes("flip_ping"));
-	assert.equal(marks().length, 2);
+	assert.equal(marks().length, 3);
 	await t.cli("stop", "main");
 });

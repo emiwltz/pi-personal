@@ -10,7 +10,7 @@ By the owner's decision, the core carries what the owner's channels and a kit of
 2. **A file out.** The bridge's one tool, `attach_file`, sends a file to the person the run answers (a `file` event); it counts as a reply.
 3. **An interrupt.** A control message (`"control": "interrupt"`, `pp interrupt`) stops the run in progress, done the moment it is seen, never queued nor shown to the model; extensions hear of it (`pi-personal.interrupt`).
 4. **The agent's own session**, pinned by its id (`--session-id`), and the commands that restart the agent's terminal only: `pp new`, `pp model`, `pp thinking`.
-5. **Piloting from a channel.** `pp remote <agent> -- <command>`: a short list of commands for the owner, a key or a secret on standard input only, and the kit's door (`kit/kit.ts`, when one is installed).
+5. **Piloting from a channel.** `pp remote <agent> -- <command>`: a short list of commands for the owner, a key or a secret on standard input only, and the extensions, on or off (`ext`). *Amended: the kit's door of 0.5 (`kit/kit.ts`) became the shipped extensions of `kit/<name>/`, listed and turned on or off by `pp ext`, one door.*
 6. **A question and its answer.** An extension asks the owner (`pi-personal.ask`); the question is shown in the terminal and said on the port (`question`), and the first answer wins, the terminal's or a control message `answer` (`answered`).
 7. **A message told without waking.** `"wake": false`: said to its conversation at once, kept in the agent's conversation as a note (`pi-personal.note`) that starts no run.
 8. **Safe mode keeps what works**: the healthy entries of `.pi/extensions/` stay on, and the tools of those that were off come back with them; the bridge alone stays the floor.

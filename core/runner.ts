@@ -10,7 +10,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { type Agent, type AgentRecord, channels, load } from "./agents.ts";
+import { type Agent, type AgentRecord, channels, load, type Shipped, withChannel } from "./agents.ts";
 import { ENV, SETTINGS_FILE } from "./name.ts";
 import { below, home, piDir, privateDir, ROOT, writeWhole } from "./paths.ts";
 import * as port from "./port.ts";
@@ -253,22 +253,24 @@ export function channelProgram(agent: Agent, channel: string): Program {
 }
 
 /**
- * The kit, when one is installed with Pi-Personal (<installation>/kit/kit.ts): a door the core opens, knowing no piece
- * of it. It runs with the agent's environment: its name, port, secrets, the state of in-agent extensions (where the
- * kit's in-agent parts keep theirs), its visible folder, and how to pilot it.
+ * How an extension that ships with Pi-Personal runs its program (kit/<name>/<name>.ts: its `check`, its `setup`): as a
+ * channel when it is one (`withChannel`, so that it works before it is turned on), otherwise with the agent's
+ * environment and the in-agent extensions' state folder, the one its pi part reads too (piEnv). None: no program.
  */
-export function kitProgram(agent: AgentRecord): Program | undefined {
-	const file = path.join(ROOT, "kit", "kit.ts");
-	if (!fs.existsSync(file)) return undefined;
+export function extProgram(agent: Agent, x: Shipped): Program | undefined {
+	if (!x.program) return undefined;
+	if (x.channel) return channelProgram(withChannel(agent, x.name), x.name);
 	try {
 		privateDir(agent.paths.extensions);
-	} catch {} // the kit's trouble to say, if it needs it
+	} catch {} // the extension's trouble to say, if it needs it
+	// Run from a channel (`pp remote`), this process carries that channel's name and settings: not this program's.
+	const { [`${ENV}_CHANNEL`]: _c, [`${ENV}_SETTINGS`]: _s, ...env } = process.env;
 	return {
 		command: process.execPath,
-		args: [file],
+		args: [x.program],
 		cwd: fs.existsSync(agent.folder) ? agent.folder : home(),
 		env: {
-			...process.env,
+			...env,
 			[`${ENV}_AGENT`]: agent.name,
 			[`${ENV}_PORT`]: agent.paths.port,
 			[`${ENV}_SECRETS`]: agent.paths.secrets,
@@ -279,7 +281,23 @@ export function kitProgram(agent: AgentRecord): Program | undefined {
 	};
 }
 
-interface Program {
+/** A program's own check (`<program> check`): its `ok`, `note` and `FAIL` lines, within 20 s. It fails on a FAIL line
+ * or an exit code that is not 0. Run by doctor and before an extension is turned on. A channel's request id is not
+ * passed on: the check is not that request. */
+export function programCheck(p: Program): { ok: boolean; lines: { level: "ok" | "note" | "FAIL"; text: string }[]; error?: string } {
+	const { [`${ENV}_REMOTE_ID`]: _id, ...env } = p.env;
+	// What it writes besides its lines (a crash) is shown at a terminal only: it may name a path of the private area.
+	const r = spawnSync(p.command, [...p.args, "check"], { cwd: p.cwd, env, encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", process.stderr.isTTY ? "inherit" : "pipe"] });
+	const lines = (r.stdout ?? "")
+		.split("\n")
+		.map((l) => /^(ok|note|FAIL)\s+(.*)$/.exec(l.trim()))
+		.filter((m): m is RegExpExecArray => !!m)
+		.map(([, level, text]) => ({ level: level as "ok" | "note" | "FAIL", text }));
+	const error = r.status === 0 ? undefined : r.error ? (r.error as NodeJS.ErrnoException).code === "ETIMEDOUT" ? "its check did not end within 20 s" : r.error.message : `its check stopped with an error (exit code ${r.status ?? r.signal}): at the machine, the same command shows why`;
+	return { ok: !error && !lines.some((l) => l.level === "FAIL"), lines, error };
+}
+
+export interface Program {
 	command: string;
 	args: string[];
 	env: NodeJS.ProcessEnv;

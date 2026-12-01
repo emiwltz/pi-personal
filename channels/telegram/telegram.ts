@@ -3,23 +3,28 @@
 // and to the agent through the port only (docs/port.md); it imports nothing from Pi-Personal's core.
 //
 // Deny by default: it obeys only the Telegram user ids on its guest list (allow.json in its private state
-// folder, outside the agent's working folder). With no list it obeys nobody. Unlisted senders are recorded, never added.
+// folder, outside the agent's working folder), in private chats and in the groups on the same list (a group is its
+// negative chat id). With no list it obeys nobody. Someone unlisted is recorded and the owner asked, in private, with
+// two buttons; nobody is added without the owner's yes. The group rules live in groups.ts.
 //
 //   run (started by Pi-Personal's keeper):  node telegram.ts
 //   who wrote and is not listed:        pp channel <agent> telegram who
-//   add someone to the list:            pp channel <agent> telegram allow <user id>
+//   add someone, or a group, to the list: pp channel <agent> telegram allow <id>
 //   check the token and the list:       pp channel <agent> telegram check   (pp doctor runs it)
 //
 // Everything specific to Telegram lives here: long polling, the guest list, Markdown shown as Telegram formatting
 // (format.ts), replies quoting the message they answer, "typing..." while the agent works, errors told to the
-// sender, splitting at 4,096 characters, files the agent sends uploaded by kind, Telegram's rates, the owner's
-// commands (/stop, /new, /login...), run through the command Pi-Personal gives its channels (PI_PERSONAL_REMOTE), and
-// the agent's questions, shown to its owner with a command to tap for each answer (/answer_<id>_<n>).
+// sender, splitting at 4,096 characters, files the agent sends uploaded by kind, albums as one message, groups and
+// their forum topics (what addresses the bot: groups.ts), the owner asked about newcomers, Telegram's rates, the
+// owner's commands (/stop, /new, /login...), run through the command Pi-Personal gives its channels
+// (PI_PERSONAL_REMOTE), and the agent's questions, shown to its owner with a command to tap for each answer
+// (/answer_<id>_<n>).
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { closeFences, toHtml } from "./format.ts";
+import { addressed, afterHandles, type Bot, clean, type Decision, decisionOf, groupQuestion, groupWait, personQuestion, placeOf, showsKey, whereOf, withoutMention } from "./groups.ts";
 
 const env = (k: string) => process.env[`PI_PERSONAL_${k}`] ?? "";
 const PORT = env("PORT");
@@ -46,7 +51,7 @@ const tokenFile = () => path.join(SECRETS, "telegram-token");
 /** The name a person gave Telegram (first and last), as it is: chosen by them. */
 const nameOf = (u: any): string => [u.first_name, u.last_name].filter(Boolean).join(" ");
 let unreadable = false;
-/** The guest list (Telegram user ids). undefined when it cannot be read: then nothing is decided, nothing is lost. */
+/** The guest list (Telegram user ids, and the groups' negative chat ids). undefined when it cannot be read: then nothing is decided, nothing is lost. */
 function guests(): string[] | undefined {
 	try {
 		const ids = JSON.parse(fs.readFileSync(allowFile(), "utf8")).allow;
@@ -85,6 +90,7 @@ interface State {
 	offset: number; // the next Telegram update to fetch; everything before it is confirmed
 	events?: number; // where we are in the agent's events.jsonl: a byte offset
 	questions?: string[]; // the agent's questions shown to the owner and not closed yet: told when they close
+	asked?: string[]; // people and groups the owner was asked about (the question went out): not asked again
 }
 const stateFile = () => path.join(STATE, "state.json");
 function loadState(): State {
@@ -168,11 +174,12 @@ async function download(fileId: string, name: string): Promise<string> {
 
 // ---- the port (docs/port.md) --------------------------------------------------------------------------------
 
-/** Submit a message: write a temporary file, then link it into the inbox under its id (exclusive and atomic). */
-function submit(msg: Record<string, unknown> & { id: string }): void {
+/** Submit a message: write a temporary file, then link it into the inbox under its id (exclusive and atomic). Whether
+ * it was new: a message already sent is not sent again. */
+function submit(msg: Record<string, unknown> & { id: string }): boolean {
 	const inbox = path.join(PORT, "inbox");
 	const final = path.join(inbox, `${msg.id}.json`);
-	if (fs.existsSync(final) || fs.existsSync(path.join(PORT, "taken", `${msg.id}.json`))) return; // already sent
+	if (fs.existsSync(final) || fs.existsSync(path.join(PORT, "taken", `${msg.id}.json`))) return false; // already sent
 	const tmp = path.join(inbox, `.${msg.id}.${process.pid}.tmp`);
 	const fd = fs.openSync(tmp, "w", 0o600);
 	fs.writeSync(fd, JSON.stringify(msg));
@@ -185,6 +192,7 @@ function submit(msg: Record<string, unknown> & { id: string }): void {
 	} finally {
 		fs.rmSync(tmp, { force: true });
 	}
+	return true;
 }
 
 const eventsFile = () => path.join(PORT, "events.jsonl");
@@ -236,29 +244,62 @@ function removeOldFiles(): void {
 
 // ---- receiving ------------------------------------------------------------------------------------------------
 
-function recordStranger(m: any): void {
-	const who = { id: m.from.id, username: m.from.username ?? null, name: nameOf(m.from) };
+let bot: Bot; // this bot, from getMe at the start: how it is addressed in a group
+
+/** Someone (or a group) not on the guest list, recorded once in unlisted.jsonl, which `who` prints. */
+function record(id: number, username: string | null, name: string): void {
 	const file = path.join(STATE, "unlisted.jsonl");
 	const seen = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-	if (!seen.includes(`"id":${who.id},`)) fs.appendFileSync(file, `${JSON.stringify({ ...who, at: new Date().toISOString() })}\n`, { mode: 0o600 });
-	log(`ignored a message from an unlisted sender: ${who.id}${who.username ? ` (@${who.username})` : ""}. To let them in: pp channel ${env("AGENT")} telegram allow ${who.id}`);
+	if (!seen.includes(`"id":${id},`)) fs.appendFileSync(file, `${JSON.stringify({ id, username, name, at: new Date().toISOString() })}\n`, { mode: 0o600 });
+	log(`ignored ${id < 0 ? "a group" : "a message from an unlisted sender"}: ${id}${username ? ` (@${username})` : ""}. To let ${id < 0 ? "it" : "them"} in: pp channel ${env("AGENT")} telegram allow ${id}`);
 }
 
-async function handle(u: any, allowed: string[]): Promise<void> {
+const GROUP = ["group", "supergroup"];
+let mentionLogged = false;
+
+/** One update: a tap, the bot added to or removed from a group, or a message (an album's items together, `album`). */
+async function handle(u: any, allowed: string[], album?: any[]): Promise<void> {
 	await menu();
 	if (u.callback_query) return tapped(u, allowed);
+	if (u.my_chat_member) return membership(u.my_chat_member, allowed);
 	const m = u.message;
-	if (!m?.from || m.chat?.type !== "private") return; // only private chats; groups are not supported yet
-	if (!allowed.includes(String(m.from.id))) return recordStranger(m);
-	const c = commandOf(m.text);
-	if (c) return obey(u, m, c); // never passed to the agent, whoever sent it
+	if (!m?.from) return;
+	const group = GROUP.includes(m.chat?.type);
+	if (!group && m.chat?.type !== "private") return; // a channel's posts: not a conversation
+	const from = String(m.from.id);
+	let text = m.text ?? m.caption ?? "";
+	if (group) {
+		// Another bot is never heard (no loop between agents), nor a message sent as a chat (an anonymous admin, a channel).
+		if (m.from.is_bot || m.sender_chat) return;
+		const how = addressed(m, bot);
+		text = withoutMention(m, bot);
+		const c = commandOf(afterHandles(text));
+		// A key shown to a group, addressed or not, approved or not: deleted at once when it is from someone on the list.
+		if (showsKey(m, bot) || (how && (c?.word === "login" || c?.word === "secret"))) return allowed.includes(from) ? refuseInGroup(m, true) : undefined;
+		if (!how) return; // the group's conversation: not for this bot, never recorded
+		// A group not on the list: the owner is asked when someone on the list addresses the bot there, never for a stranger.
+		if (!allowed.includes(String(m.chat.id))) return allowed.includes(from) ? askGroup(m.chat) : undefined;
+		if (c) return allowed.includes(from) ? refuseInGroup(m, false) : undefined;
+		if (!allowed.includes(from)) return stranger(m);
+		if (how === "mention" && !mentionLogged) {
+			mentionLogged = true; // once: the proof that Telegram delivers a plain mention to this bot
+			log(`a message reached this bot by a plain @mention in a group (${m.chat.id})`);
+		}
+	} else {
+		if (!allowed.includes(from)) return stranger(m);
+		const c = commandOf(m.text);
+		if (c) return obey(u, m, c); // never passed to the agent, whoever sent it
+	}
 	const attachments: string[] = [];
 	const notes: string[] = [];
 	const files: [string, string][] = [];
-	if (m.photo?.length) files.push([m.photo.at(-1).file_id, `${u.update_id}-photo.jpg`]);
-	for (const k of ["document", "voice", "audio", "video", "video_note"]) {
-		const f = m[k];
-		if (f?.file_id) files.push([f.file_id, `${u.update_id}-${f.file_name ?? `${k}${extension(f.mime_type)}`}`]);
+	for (const x of album ?? [u]) {
+		const xm = x.message;
+		if (xm.photo?.length) files.push([xm.photo.at(-1).file_id, `${x.update_id}-photo.jpg`]);
+		for (const k of ["document", "voice", "audio", "video", "video_note"]) {
+			const f = xm[k];
+			if (f?.file_id) files.push([f.file_id, `${x.update_id}-${f.file_name ?? `${k}${extension(f.mime_type)}`}`]);
+		}
 	}
 	for (const [id, name] of files) {
 		try {
@@ -267,13 +308,19 @@ async function handle(u: any, allowed: string[]): Promise<void> {
 			notes.push(`(an attachment could not be saved: ${(err as Error).message})`);
 		}
 	}
+	// An album's other captions follow the one that decided.
+	const captions = (album ?? []).filter((x) => x !== u).map((x) => x.message.caption ?? "");
 	// A forwarded message was written by someone else: said so, so that it never reads as the sender's own request.
 	const origin = forwardedFrom(m);
-	const body = [...(origin ? [`(Forwarded: written by ${origin}, not by the sender.)`] : []), m.text ?? m.caption ?? "", ...notes].filter(Boolean).join("\n");
-	if (!body && !attachments.length) return; // stickers, locations...: nothing to pass on
-	const id = `tg-${u.update_id}`;
-	const conversation = `telegram:${m.chat.id}`; // one chat is one conversation: the agent answers it in a run of its own
-	submit({
+	// In a group, everyone there reads the answer: the agent is told, since what it knows of one person may be said there.
+	const head = group ? [`(In the Telegram group ${m.chat.title ? `"${clean(m.chat.title)}"` : "with no name"}: everyone there reads your answer.)`] : [];
+	const body = [...head, ...(origin ? [`(Forwarded: written by ${origin}, not by the sender.)`] : []), text, ...captions, ...notes].filter(Boolean).join("\n");
+	if (body === head.join("") && !attachments.length) return; // stickers, locations...: nothing to pass on
+	// An album has an id of its own: fetched again in part after a restart, it is the same message, dropped as a duplicate.
+	const id = album ? `tg-${m.chat.id}-${m.media_group_id}`.replace(/[^A-Za-z0-9._-]/g, "_") : `tg-${u.update_id}`;
+	// One chat (one forum topic) is one conversation: the agent answers it in a run of its own.
+	const conversation = `telegram:${whereOf(m)}`;
+	const fresh = submit({
 		id,
 		text: body,
 		// Several guests share one agent: who wrote goes beside the text, never in it. The core writes it above the text
@@ -283,6 +330,91 @@ async function handle(u: any, allowed: string[]): Promise<void> {
 		from: { message: m.message_id }, // ours, echoed back on the answer: the message to quote
 		conversation,
 	});
+	// Fetched again after a restart, or an item that came after the album was passed on (0.8 s after the one before
+	// it, or 3 s after the first): the port would take it as the same message twice, so it is said here.
+	if (!fresh && album) log(`an album was already passed on (${id}): ${album.length} item(s) given again were not passed on`);
+}
+
+/**
+ * Ask the owner, in their private chat, with two buttons: once per person or group (`state.asked`), or again when
+ * `again`. The mark is written once the question went out: a failed send asks again next time, never zero times. With
+ * no owner on the guest list, nobody is asked: `who` still lists them.
+ */
+async function askOwner(id: string, q: { text: string; buttons: { text: string; data: string }[][] }, again = false): Promise<void> {
+	const o = owner();
+	if (!o || !guests()?.includes(o) || (!again && state.asked?.includes(id))) return;
+	if (!(await sendOne(o, q.text, undefined, false, q.buttons))) return;
+	state.asked = [...new Set([...(state.asked ?? []), id])];
+	saveState();
+}
+
+/** A group not on the list: silence there, the owner asked. Added by someone on the list (`by`), always (adding is
+ * deliberate, and how a "no" is undone); addressed there by one of them, once. */
+function askGroup(chat: any, by?: any): Promise<void> {
+	record(chat.id, null, clean(chat.title));
+	const who = by ? `"${clean(senderOf(by).name) || "someone"}" (Telegram user ${by.id})` : undefined;
+	return askOwner(String(chat.id), groupQuestion(String(chat.id), clean(chat.title), who), !!by);
+}
+
+/** Someone not on the list wrote (in private, or addressed the bot in an allowed group): silence, the owner asked once.
+ * Their message is not kept: once allowed, they are asked to send it again. */
+function stranger(m: any): Promise<void> {
+	record(m.from.id, m.from.username ?? null, nameOf(m.from));
+	const s = senderOf(m.from);
+	const who = `${s.name ? `"${clean(s.name)}" ` : ""}(${s.id})`;
+	const title = GROUP.includes(m.chat.type) ? clean(m.chat.title) : undefined;
+	return askOwner(String(m.from.id), personQuestion(who, String(m.from.id), whereOf(m), title, m.message_id, GROUP.includes(m.chat.type) ? withoutMention(m, bot) : (m.text ?? m.caption ?? "")));
+}
+
+/**
+ * Telegram turns a group into a supergroup (when a member becomes an admin, when topics are turned on...) and gives it
+ * a new id: the bot is told it joined the new one, and two notes say which group became which. Its place on the guest
+ * list follows, so that the owner is not asked about the same group twice. Read from a whole fetch before its updates
+ * are handled, since the notes come after the news of joining; if they came in a later fetch, the owner was asked
+ * meanwhile, and is told there is nothing to answer.
+ */
+async function moved(updates: any[]): Promise<void> {
+	for (const u of updates) {
+		const m = u.message;
+		const [from, to] = m?.migrate_to_chat_id ? [String(m.chat.id), String(m.migrate_to_chat_id)] : m?.migrate_from_chat_id ? [String(m.migrate_from_chat_id), String(m.chat.id)] : [];
+		const now = from && to ? guests() : undefined;
+		if (!now?.includes(from!)) continue;
+		writeGuests([...new Set(now.map((i) => (i === from ? to! : i)))]);
+		log(`the group ${from} is now ${to} (Telegram made it a supergroup): it keeps its place on the guest list`);
+		const o = owner();
+		if (o && state.asked?.includes(to!)) await sendOne(o, `👥 The group${m.chat.title ? ` "${clean(m.chat.title)}"` : ""} I just asked you about is one you already said yes to: Telegram gave it a new id. I keep answering there.`, undefined, false);
+	}
+}
+
+/** The bot added to a group (the owner is asked when someone on the list added it; a stranger's group is only
+ * recorded, for `who`: nobody can make the bot question its owner by adding it to groups) or removed from one (it
+ * leaves the list). A private chat's block or unblock changes nothing. */
+async function membership(c: any, allowed: string[]): Promise<void> {
+	if (!GROUP.includes(c.chat?.type)) return;
+	const member = (s: any) => s?.status === "member" || s?.status === "administrator" || (s?.status === "restricted" && s.is_member);
+	const id = String(c.chat.id);
+	if (member(c.new_chat_member) && !member(c.old_chat_member)) {
+		if (allowed.includes(id)) return; // on the list already: a group Telegram just gave a new id (see `moved`)
+		return allowed.includes(String(c.from?.id)) ? askGroup(c.chat, c.from) : record(c.chat.id, null, clean(c.chat.title));
+	}
+	if (!member(c.new_chat_member) && member(c.old_chat_member)) {
+		if (allowed.includes(id)) writeGuests(allowed.filter((i) => i !== id));
+		log(`removed from the group ${id}: it is off the guest list`);
+	}
+}
+
+/** A command in a group: obeyed only in the owner's private chat. A key shown to the group is deleted first, and the
+ * line about it quotes nothing. The line is not waited for: a group at its 20 a minute must not hold up the messages
+ * read after it (the owner's /stop in private). */
+async function refuseInGroup(m: any, key: boolean): Promise<void> {
+	const where = whereOf(m);
+	const line = "Commands work only in my private chat.";
+	if (!key) return void sendOne(where, line, m.message_id, false);
+	const gone = await call("deleteMessage", { chat_id: m.chat.id, message_id: m.message_id }).then(
+		() => true,
+		(err) => /message to delete not found/.test(String((err as Error)?.message)), // gone already: another bot of the group was faster
+	);
+	void sendOne(where, `${line}\n⚠️ That message held a key everyone here could read: change it.${gone ? "" : "\n⚠️ It could not be deleted from this group: delete it yourself."}`, undefined, false);
 }
 
 /** Who wrote a forwarded message, as far as Telegram says: a name in quotes (chosen by them), or "someone". */
@@ -290,7 +422,7 @@ function forwardedFrom(m: any): string | undefined {
 	const o = m.forward_origin;
 	const raw = o ? (o.sender_user ? nameOf(o.sender_user) : (o.sender_user_name ?? o.chat?.title ?? "")) : m.forward_from ? nameOf(m.forward_from) : (m.forward_sender_name ?? m.forward_from_chat?.title);
 	if (raw === undefined && !o) return undefined;
-	const name = String(raw ?? "").replace(/["“”«»()[\]{}\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 64);
+	const name = clean(raw);
 	return name ? `"${name}"` : "someone";
 }
 
@@ -304,19 +436,53 @@ export const senderOf = (f: any, ownerId = owner()): { name?: string; id: string
 
 const extension = (mime?: string) => (mime ? `.${mime.split("/")[1]?.split(";")[0] ?? "bin"}` : "");
 
+/** An album's items come as one update each, within moments: seen first, and last grown, by chat and album. */
+const albums = new Map<string, { first: number; last: number; items: number }>();
+const joined = new Set<number>(); // news of joining a supergroup, held once: see receive
+
 async function receive(): Promise<never> {
 	for (let failures = 0; ; ) {
 		try {
-			const updates = await call("getUpdates", { offset: state.offset, timeout: 30, allowed_updates: ["message", "callback_query"] }, 45_000);
+			const updates: any[] = await call("getUpdates", { offset: state.offset, timeout: 30, allowed_updates: ["message", "callback_query", "my_chat_member"] }, 45_000);
 			failures = 0;
+			await moved(updates);
+			const done = new Set<number>(); // an album's items, handled with its first
+			let wait = 0;
 			for (const u of updates) {
 				const allowed = guests();
 				if (!allowed) break; // the guest list cannot be read: confirm nothing, fetch these again later
-				await handle(u, allowed);
+				// A supergroup just joined may be a group Telegram gave a new id; its two notes follow within a moment (300 ms
+				// with a real bot). Held once, unconfirmed, when nothing comes after it: fetched again with them, `moved` sees
+				// the same group, and the owner is not asked about it twice.
+				if (u.my_chat_member?.chat?.type === "supergroup" && u === updates.at(-1) && !joined.has(u.update_id)) {
+					joined.add(u.update_id);
+					wait = 1000;
+					break;
+				}
+				const m = u.message;
+				const album = m?.media_group_id ? updates.filter((x) => x.message?.media_group_id === m.media_group_id && x.message.chat?.id === m.chat?.id) : undefined;
+				if (album && !done.has(u.update_id)) {
+					// While more items may come (the album grew a moment ago), stop here without confirming it or anything
+					// after it: it is fetched again, whole, a moment later. Its items may come between other chats' updates.
+					const key = `${m.chat?.id}:${m.media_group_id}`;
+					const now = Date.now();
+					const a = albums.get(key) ?? { first: now, last: now, items: 0 };
+					if (a.items !== album.length) Object.assign(a, { last: now, items: album.length });
+					albums.set(key, a);
+					if (now - a.last < 800 && now - a.first < 3000) {
+						wait = 300;
+						break;
+					}
+					albums.delete(key);
+					for (const x of album) done.add(x.update_id);
+					// The item with the caption decides (in a group, whether it is addressed); the others are attached.
+					await handle(album.find((x) => x.message.caption !== undefined) ?? album[0], allowed, album);
+				} else if (!album) await handle(u, allowed);
 				// The update is in the port (or deliberately ignored): only now confirm it to Telegram.
 				state.offset = u.update_id + 1;
 				saveState();
 			}
+			if (wait) await sleep(wait);
 		} catch (err) {
 			if (err instanceof TelegramError && err.code === 401) {
 				log(`Telegram refuses the bot token: store a valid one (pp secret set ${env("AGENT")} telegram-token), then: pp restart ${env("AGENT")}`);
@@ -342,12 +508,12 @@ const COMMANDS: Record<string, string[]> = {
 	restart: ["restart"],
 	login: ["login"],
 	secret: ["secret", "set"],
-	kit: ["kit"],
+	ext: ["ext"],
 	answer: ["answer"],
 	help: [],
 };
 /** What each command's reply starts with, so that a reply is told from the agent's own at a glance. */
-const ICON: Record<string, string> = { stop: "⏹", new: "✨", model: "🧠", thinking: "💭", status: "📊", restart: "🔄", login: "🔑", secret: "🔒", kit: "🧰", answer: "✅" };
+const ICON: Record<string, string> = { stop: "⏹", new: "✨", model: "🧠", thinking: "💭", status: "📊", restart: "🔄", login: "🔑", secret: "🔒", ext: "🧰", answer: "✅" };
 const HELP = [
 	"📖 **Commands** (only you can use them)",
 	"",
@@ -365,7 +531,10 @@ const HELP = [
 	"/login `provider` `key` — an API key",
 	"/secret `name` `value` — a secret for its tools",
 	"",
-	"A question from the agent comes with buttons to answer it. /kit runs the kit's commands, when one is installed. Anything else goes to the agent.",
+	"**Extensions** (what it can do)",
+	"/ext — the list; `/ext on name`, `/ext off name`",
+	"",
+	"A question from the agent comes with buttons to answer it. Anything else goes to the agent.",
 ].join("\n");
 /** The menu Telegram shows when the owner types "/": in the owner's chat only, guests see none. */
 const MENU = [
@@ -375,6 +544,7 @@ const MENU = [
 	["model", "Choose its model"],
 	["thinking", "Choose how much it thinks"],
 	["restart", "Restart it"],
+	["ext", "Its extensions, on or off"],
 	["login", "Give it an API key: /login provider key"],
 	["secret", "Store a secret: /secret name value"],
 	["help", "All commands"],
@@ -414,9 +584,9 @@ export function commandOf(text: unknown): { word: string; rest: string; parts: s
 async function obey(u: any, m: any, c: { word: string; rest: string; parts: string[] }): Promise<void> {
 	const chat = String(m.chat.id);
 	// A message deleted from the chat is not quoted.
-	const say = (text: string, quote = true) => sendOne(chat, text, quote ? m.message_id : undefined, false);
+	const say = async (text: string, quote = true) => void (await sendOne(chat, text, quote ? m.message_id : undefined, false));
 	if (String(m.from.id) !== owner() || forwardedFrom(m) !== undefined) return say(`/${c.word} is obeyed only from this agent's owner, in a message of their own.`);
-	if (c.word === "help") return sendOne(chat, HELP, m.message_id);
+	if (c.word === "help") return void (await sendOne(chat, HELP, m.message_id));
 	if (c.word === "login" || c.word === "secret") {
 		const form = `Send it in one message: /${c.word} ${c.word === "login" ? "<provider> <key>" : "<name> <value>"}. That message is deleted from this chat at once.`;
 		if (!c.rest) return say(form);
@@ -449,8 +619,10 @@ async function obey(u: any, m: any, c: { word: string; rest: string; parts: stri
 		const title = c.word === "model" ? "Model" : "Thinking";
 		const options = choose ? choices(c.word, now, choose[1].split(" ")) : [];
 		const text = `${ICON[c.word]} **${title}**: ${now.startsWith("not set") ? now.replace(/^not set: /, "not set (") + ")" : `\`${now}\``}${options.length ? "\nTap to change it:" : ""}`;
-		return sendOne(chat, text, m.message_id, true, options.length ? options : undefined);
+		return void (await sendOne(chat, text, m.message_id, true, options.length ? options : undefined));
 	}
+	// The list keeps its lines as they are, under a title that says how to change one.
+	if (c.word === "ext" && !c.rest && !said.startsWith("⚠️")) return say(`${ICON.ext} Extensions (/ext on name, /ext off name)\n${said}`);
 	return say(shown(c.word, said));
 }
 
@@ -481,11 +653,57 @@ async function tapped(u: any, allowed: string[]): Promise<void> {
 	call("answerCallbackQuery", { callback_query_id: q.id }).catch(() => {}); // only ends the spinner on the button
 	const m = q.message;
 	if (!q.from || m?.chat?.type !== "private" || !allowed.includes(String(q.from.id))) return;
+	const d = decisionOf(q.data);
+	if (d) {
+		if (String(q.from.id) !== owner()) return; // a question about a person or a group: the owner's alone
+		call("editMessageReplyMarkup", { chat_id: m.chat.id, message_id: m.message_id }).catch(() => {});
+		return decide(d, m);
+	}
 	const c = commandOf(q.data);
 	const carried = c && (c.word === "answer" ? c.parts.length === 2 : (c.word === "model" || c.word === "thinking") && c.rest);
 	if (!carried) return; // only what this channel's buttons carry
 	call("editMessageReplyMarkup", { chat_id: m.chat.id, message_id: m.message_id }).catch(() => {});
 	return obey(u, { chat: m.chat, from: q.from, message_id: m.message_id }, c!);
+}
+
+/** The owner's answer about a person or a group. Allowed: on the list (the terminal's own writer), the owner told, and
+ * a person told where they wrote to send their message again (it was not kept). A tap fetched twice (a restart before
+ * it was confirmed) adds nothing and repeats only the owner's line. Ignored: the mark stays, nobody is asked again. */
+/** Whether Telegram shows this bot a plain @mention in that group: only with its privacy mode off (BotFather's
+ * /setprivacy), or as an admin of the group. Otherwise it gets replies to its messages and commands, nothing else.
+ * When Telegram does not say, yes: no false alarm. */
+async function seesMentions(chat: string): Promise<boolean> {
+	try {
+		if ((await call("getMe", {}, 10_000)).can_read_all_group_messages) return true;
+		return (await call("getChatMember", { chat_id: Number(chat), user_id: bot.id }, 10_000)).status === "administrator";
+	} catch {
+		return true;
+	}
+}
+
+async function decide(d: Decision, q: any): Promise<void> {
+	const here = String(q.chat.id);
+	const group = d.id.startsWith("-");
+	const now = guests();
+	if (!now) return; // unreadable: nothing decided; the owner taps again once it is fixed
+	if (!d.allow) {
+		// "No" to a group means silence there, even if it was on the list (let in at the terminal, or a "yes" tapped first).
+		if (group && now.includes(d.id)) writeGuests(now.filter((i) => i !== d.id));
+		return void (await sendOne(here, group ? "🔇 I stay silent there. To change your mind: remove me from the group, then add me again." : "🔇 Ignored: I will not ask about them again.", q.message_id, false));
+	}
+	const already = now.includes(d.id);
+	if (!already) writeGuests([...now, d.id]);
+	const memory = "What I know may be said there: I am one agent with one memory.";
+	const yes = !group
+		? "✅ Allowed: they can talk to me now, here and in groups."
+		: (await seesMentions(d.id))
+			? `✅ I answer there now when someone you allowed mentions me or replies to me. ${memory}`
+			: `✅ I answer there now when someone you allowed replies to one of my messages. ${memory}\n⚠️ Telegram does not show me a plain @mention in that group. To let me see them: make me an admin of the group. Or, for every group: turn off my privacy mode at @BotFather (/setprivacy, Disable), then remove me from the group and add me again.`;
+	await sendOne(here, yes, q.message_id, false);
+	if (already || !d.chat || !d.message) return;
+	// Not waited for in a group: see refuseInGroup.
+	if (d.chat === d.id) await sendOne(d.chat, "You can talk to me now: send your message again.", d.message, false);
+	else if (now.includes(placeOf(d.chat).chat)) void sendOne(d.chat, "You can talk to me now: mention me again.", d.message, false);
 }
 
 /** Run Pi-Personal's `remote` command with these words, `input` on its standard input; what it said, for the chat. Its
@@ -498,14 +716,14 @@ function remote(words: string[], update: number, input = ""): Promise<string> {
 		return Promise.resolve("⚠️ This Pi-Personal is too old to take commands from Telegram: pp update, on the machine.");
 	}
 	return new Promise((resolve) => {
-		// A group of its own, so that what it started (a kit's program) is stopped with it when it takes too long.
+		// A group of its own, so that what it started (an extension's check, pi's own install) is stopped with it when it takes too long.
 		const child = spawn(command[0], [...command.slice(1), ...words], { env: { ...process.env, PI_PERSONAL_REMOTE_ID: `tg-${update}` }, stdio: ["pipe", "pipe", "pipe"], detached: true });
 		let out = "";
 		child.stdout.on("data", (b) => (out += b));
 		child.stderr.on("data", (b) => (out += b));
 		child.stdin.on("error", () => {}); // it may end before reading its input
 		child.stdin.end(input);
-		// The updates are read one after the other: a command that never ends (the kit runs anything) would keep every
+		// The updates are read one after the other: a command that never ends (pi adding a package, say) would keep every
 		// later message, /stop included, from being read. The other commands end well within this.
 		const timer = setTimeout(() => {
 			try {
@@ -527,13 +745,14 @@ function remote(words: string[], update: number, input = ""): Promise<string> {
 
 // ---- "typing..." while the agent works on a message from a chat -----------------------------------------------
 
-const working = new Map<string, { ids: Set<string>; since: number }>(); // chat -> messages the agent took, not settled
+const working = new Map<string, { ids: Set<string>; since: number }>(); // chat (or topic) -> messages the agent took, not settled
 const TYPING_MAX_MS = 10 * 60_000;
 
 function typing(): void {
-	for (const [chat, w] of working) {
-		if (Date.now() - w.since > TYPING_MAX_MS) working.delete(chat);
-		else call("sendChatAction", { chat_id: chat, action: "typing" }, 10_000).catch(() => {}); // only a courtesy
+	for (const [where, w] of working) {
+		const { chat, thread } = placeOf(where);
+		if (Date.now() - w.since > TYPING_MAX_MS) working.delete(where);
+		else call("sendChatAction", { chat_id: chat, ...(thread ? { message_thread_id: thread } : {}), action: "typing" }, 10_000).catch(() => {}); // only a courtesy
 	}
 }
 const toldFirst = new Set<string>(); // messages said before they were taken: told without waking the agent, no run follows
@@ -541,7 +760,7 @@ function track(e: any): void {
 	if (e.type === "message" || e.type === "file") for (const r of e.refs ?? []) toldFirst.add(String(r.id));
 	// The agent took in a message of one of our chats (its refs say which), on the guest list.
 	const chat = e.type === "taken" && !toldFirst.has(String(e.id)) ? (e.refs ?? []).map((r: any) => String(r.conversation ?? "")).find((c: string) => c.startsWith("telegram:"))?.slice(9) : undefined;
-	if (chat && guests()?.includes(chat)) {
+	if (chat && guests()?.includes(placeOf(chat).chat)) {
 		const w = working.get(chat) ?? { ids: new Set<string>(), since: Date.now() };
 		w.ids.add(e.id);
 		working.set(chat, w);
@@ -577,35 +796,48 @@ export function split(text: string, limit = LIMIT): string[] {
 }
 
 const lastSent = new Map<string, number>();
+const groupSent = new Map<string, number[]>(); // a group's chat id -> when its last messages went, for its rate
 let lastAny = 0;
-/** Telegram's limits: about one message per second in a chat, about thirty per second overall. */
-async function turn(chat: string): Promise<void> {
-	const wait = Math.max((lastSent.get(chat) ?? 0) + 1050 - Date.now(), lastAny + 40 - Date.now(), 0);
-	if (wait) await sleep(wait);
+/** Telegram's limits: about one message per second in a chat (all of a group's topics together), twenty a minute in a
+ * group, about thirty per second overall. The slot is taken before the wait: two sends to one chat at the same time
+ * (the agent's answer, and a line the channel says by itself) never share it. */
+async function turn(where: string): Promise<void> {
+	const { chat } = placeOf(where);
+	const now = Date.now();
+	const at = now + Math.max((lastSent.get(chat) ?? 0) + 1050 - now, lastAny + 40 - now, groupWait(groupSent.get(chat) ?? [], now), 0);
+	lastSent.set(chat, at); // not lastAny: a group waiting for its minute holds up no other chat
+	if (chat.startsWith("-")) groupSent.set(chat, [...(groupSent.get(chat) ?? []).filter((t) => at - t < 60_000), at]);
+	if (at > now) await sleep(at - now);
 }
-function sentTo(chat: string): void {
-	lastSent.set(chat, Date.now());
-	lastAny = Date.now();
+/** A send done: the next one in that chat counts its second from now. */
+function sentTo(where: string): void {
+	const { chat } = placeOf(where);
+	const now = Date.now();
+	lastSent.set(chat, Math.max(lastSent.get(chat) ?? 0, now));
+	lastAny = Math.max(lastAny, now);
 }
 /**
  * Send one piece. Telegram's own behaviour lives here, not in the core: Markdown shown as Telegram formatting,
  * a reply quoting the message it answers, and Telegram's limits. If Telegram refuses the formatting, the piece
- * goes again as plain text, so a formatting mistake never loses a reply.
+ * goes again as plain text, so a formatting mistake never loses a reply. `where` is a chat, or a group's chat and forum
+ * topic (`<chat>:<topic>`). It says whether the piece was sent: Telegram may refuse it for good (the bot was blocked).
  */
-async function sendOne(chat: string, text: string, replyTo?: number, format = true, buttons?: { text: string; data: string }[][]): Promise<void> {
+async function sendOne(where: string, text: string, replyTo?: number, format = true, buttons?: { text: string; data: string }[][]): Promise<boolean> {
 	let formatted = format;
+	const { chat, thread } = placeOf(where);
 	for (let attempt = 0; ; attempt++) {
-		await turn(chat);
+		await turn(where);
 		try {
 			await call("sendMessage", {
 				chat_id: chat,
+				...(thread ? { message_thread_id: thread } : {}),
 				...(formatted ? { text: toHtml(text), parse_mode: "HTML" } : { text }),
 				link_preview_options: { is_disabled: true },
 				...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
 				...(buttons ? { reply_markup: { inline_keyboard: buttons.map((row) => row.map((b) => ({ text: b.text, callback_data: b.data }))) } } : {}),
 			});
-			sentTo(chat);
-			return;
+			sentTo(where);
+			return true;
 		} catch (err) {
 			if (err instanceof TelegramError && err.code === 429) {
 				log(`Telegram asks to slow down; waiting ${err.retryAfter ?? 5} s`);
@@ -618,8 +850,8 @@ async function sendOne(chat: string, text: string, replyTo?: number, format = tr
 				continue;
 			}
 			if (err instanceof TelegramError && err.code >= 400 && err.code < 500) {
-				log(`could not send to chat ${chat}, skipping this reply: ${err.message}`);
-				return;
+				log(`could not send to chat ${where}, skipping this reply: ${err.message}`);
+				return false;
 			}
 			const delay = Math.min(60_000, 1000 * 2 ** attempt);
 			log(`sending failed (${(err as Error).message}); retrying in ${Math.round(delay / 1000)} s`);
@@ -642,9 +874,10 @@ const DOCUMENT: [RegExp, string, string] = [/$/, "sendDocument", "document"];
  * as a document. What cannot be sent (too large, gone, refused) is told to the sender in one line: a failed upload
  * never holds up the events after it.
  */
-async function sendFile(chat: string, file: string, replyTo?: number): Promise<void> {
+async function sendFile(where: string, file: string, replyTo?: number): Promise<void> {
 	const name = path.basename(file);
-	const tell = (why: string) => sendOne(chat, `⚠️ The agent sent a file that could not be delivered: ${name} (${why}).`, replyTo, false);
+	const { chat, thread } = placeOf(where);
+	const tell = async (why: string) => void (await sendOne(where, `⚠️ The agent sent a file that could not be delivered: ${name} (${why}).`, replyTo, false));
 	let data: Buffer;
 	try {
 		const st = fs.statSync(file); // as it is now: the agent may have changed it since it sent it
@@ -659,15 +892,16 @@ async function sendFile(chat: string, file: string, replyTo?: number): Promise<v
 	const timeout = 30_000 + Math.round(data.length / 200);
 	let tries = 0; // answers that failed (5xx) and stalled uploads; a network that is down is waited for, as sendOne does
 	for (let attempt = 0; ; attempt++) {
-		await turn(chat);
+		await turn(where);
 		const form = new FormData();
 		form.set("chat_id", chat);
+		if (thread) form.set("message_thread_id", String(thread));
 		if (replyTo) form.set("reply_parameters", JSON.stringify({ message_id: replyTo, allow_sending_without_reply: true }));
 		form.set(field, new Blob([data]), name);
 		const began = Date.now();
 		try {
 			await call(method, form, timeout);
-			sentTo(chat);
+			sentTo(where);
 			return;
 		} catch (err) {
 			const refused = err instanceof TelegramError && err.code >= 400 && err.code < 500;
@@ -682,7 +916,7 @@ async function sendFile(chat: string, file: string, replyTo?: number): Promise<v
 			}
 			const counted = err instanceof TelegramError || Date.now() - began > timeout - 1000;
 			if (refused || (counted && ++tries >= 3)) {
-				log(`could not send ${name} to chat ${chat}: ${(err as Error).message}`);
+				log(`could not send ${name} to chat ${where}: ${(err as Error).message}`);
 				return tell((err as Error).message);
 			}
 			await sleep(Math.min(60_000, 1000 * 2 ** attempt));
@@ -723,8 +957,8 @@ async function relayQuestion(e: any, allowed: string[]): Promise<void> {
 		state.questions = [...(state.questions ?? []), String(e.id)];
 		const pieces = split(lines.join("\n"));
 		for (let i = 0; i < pieces.length; i++) await sendOne(me, pieces[i], undefined, false, i === pieces.length - 1 && buttons.length ? buttons : undefined);
-		const chat = other?.startsWith("telegram:") ? other.slice("telegram:".length) : undefined;
-		if (chat && allowed.includes(chat)) await sendOne(chat, "⏳ The agent waits for its owner's answer before it can go on.", undefined, false);
+		const where = other?.startsWith("telegram:") ? other.slice("telegram:".length) : undefined;
+		if (where && allowed.includes(placeOf(where).chat)) await sendOne(where, "⏳ The agent waits for its owner's answer before it can go on.", undefined, false);
 	} else if (e.type === "answered" && state.questions?.includes(String(e.id))) {
 		state.questions = state.questions.filter((q) => q !== String(e.id));
 		const here = e.by === "port" && answeredHere.delete(String(e.id));
@@ -768,8 +1002,8 @@ async function send(): Promise<never> {
 			}
 			await relayQuestion(e, allowed);
 			for (const [chat, c] of chats) {
-				// Only to people on the guest list (in a private chat, the chat id is the person's id).
-				if (!allowed.includes(chat)) {
+				// Only to people and groups on the guest list (in a private chat, the chat id is the person's id).
+				if (!allowed.includes(placeOf(chat).chat)) {
 					log(`not sending to chat ${chat}: it is not on the guest list`);
 					continue;
 				}
@@ -985,12 +1219,13 @@ async function main(args: string[]): Promise<void> {
 		const file = path.join(STATE, "unlisted.jsonl");
 		const rows = fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
 		if (!rows.length) console.log("Nobody unlisted has written yet. Send a message to the bot from Telegram, then run this again.");
-		for (const r of rows) console.log(`${r.id}  ${r.username ? `@${r.username}  ` : ""}${r.name}  (first message ${r.at})`);
+		// A group (a negative id) is listed when it was asked about: added, or mentioned before it was allowed.
+		for (const r of rows) console.log(`${r.id}  ${r.id < 0 ? `group "${r.name}"  (first seen ${r.at})` : `${r.username ? `@${r.username}  ` : ""}${r.name}  (first message ${r.at})`}`);
 		console.log(`Allowed: ${guests()?.join(", ") || "nobody"}`);
 		return;
 	}
 	if (cmd === "allow" || cmd === "deny") {
-		if (!arg || !/^\d+$/.test(arg)) throw new Error(`usage: pp channel <agent> telegram ${cmd} <numeric Telegram user id>`);
+		if (!arg || !/^-?\d+$/.test(arg)) throw new Error(`usage: pp channel <agent> telegram ${cmd} <numeric Telegram user id, or a group's negative id>`);
 		const now = guests();
 		if (!now) throw new Error(`the guest list ${allowFile()} cannot be read; fix or delete it first`);
 		const ids = writeGuests(cmd === "allow" ? [...new Set([...now, arg])] : now.filter((i) => i !== arg));
@@ -1030,7 +1265,7 @@ async function main(args: string[]): Promise<void> {
 		return;
 	}
 	if (cmd === "setup") return setup();
-	if (cmd) throw new Error(`unknown command "${cmd}": use setup, who, allow <id>, deny <id> or check`);
+	if (cmd) throw new Error(`unknown command "${cmd}": use setup, who, allow <id>, deny <id>, owner or check`);
 	fs.mkdirSync(STATE, { recursive: true, mode: 0o700 });
 	removeOldFiles();
 	state = loadState();
@@ -1038,9 +1273,9 @@ async function main(args: string[]): Promise<void> {
 		state.events = fs.existsSync(eventsFile()) ? fs.statSync(eventsFile()).size : 0; // a first start: only what comes next
 		saveState();
 	}
-	const me = await call("getMe", {});
+	bot = await call("getMe", {});
 	const g = guests();
-	log(`connected as @${me.username}; ${g?.length ? `obeying ${g.join(", ")}` : g ? "obeying nobody yet (deny by default)" : "the guest list cannot be read"}`);
+	log(`connected as @${bot.username}; ${g?.length ? `obeying ${g.join(", ")}` : g ? "obeying nobody yet (deny by default)" : "the guest list cannot be read"}`);
 	await menu();
 	setInterval(typing, 4500).unref();
 	await Promise.race([receive(), send()]);

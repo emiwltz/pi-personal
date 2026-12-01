@@ -312,3 +312,26 @@ export default function (pi) {
 	});
 }
 `;
+
+/**
+ * Another installation of this Pi-Personal, in the test's folder, with a kit/ of its own: each folder of `kit` copied
+ * there under its own name (none: no kit/ at all). The core is copied, since it finds its installation by its own real
+ * path; the rest is linked. `cli` runs that installation's pp with the test's environment (and `extra`, `input`).
+ */
+export function installation(t: Env, kit?: string[], name = "inst") {
+	const root = path.join(t.dir, name);
+	fs.mkdirSync(root, { recursive: true });
+	fs.cpSync(path.join(ROOT, "core"), path.join(root, "core"), { recursive: true });
+	fs.copyFileSync(path.join(ROOT, "package.json"), path.join(root, "package.json"));
+	for (const d of ["node_modules", "channels", "docs"]) fs.symlinkSync(path.join(ROOT, d), path.join(root, d));
+	for (const dir of kit ?? []) fs.cpSync(dir, path.join(root, "kit", path.basename(dir)), { recursive: true });
+	const cli = (args: string[], opts: { input?: string; env?: NodeJS.ProcessEnv } = {}) =>
+		new Promise<{ code: number; stdout: string; stderr: string }>((done) => {
+			if (!t.env.HC_SESSION?.startsWith("pt")) throw new Error("refusing to run outside an isolated Herdr Core");
+			const child = execFile(process.execPath, [path.join(root, "core", "cli.ts"), ...args], { env: { ...t.env, ...opts.env }, timeout: 150_000 }, (err, stdout, stderr) =>
+				done({ code: err ? (typeof (err as { code?: unknown }).code === "number" ? (err as { code: number }).code : 1) : 0, stdout, stderr }),
+			);
+			child.stdin?.end(opts.input ?? "");
+		});
+	return { root, cli };
+}

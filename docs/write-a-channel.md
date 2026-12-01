@@ -97,7 +97,7 @@ It receives these environment variables:
 
 **Your own commands.** `pp channel [agent] <channel> [args...]` runs your `command` with the extra arguments, exactly as given (options included), and the same environment. Use it for setup commands, like `pp channel telegram allow <id>`. The channel must be declared in `pi-personal.json` and not disabled (`"enabled": false`) for this to work (a channel that ships with Pi-Personal works before, so that it can set itself up). If your program answers `check` with one line per check, starting with `ok`, `note` or `FAIL`, `pp channel <channel> check` runs it; `pp doctor` runs `check` only for the channels that ship with Pi-Personal, never a program of your own.
 
-**A guided setup.** A channel that ships with Pi-Personal can answer `setup`: an interactive command, in the user's terminal, that asks for what the channel needs (a token, the first person to allow) and exits 0 when the channel can start, 3 when the user skipped it. `pp setup` offers each shipped channel and runs its `setup` before turning it on; the core itself knows no channel by name. Telegram's is the example.
+**A guided setup.** A channel that ships with Pi-Personal can answer `setup`: an interactive command, in the user's terminal, that asks for what the channel needs (a token, the first person to allow) and exits 0 when the channel can start, 3 when the user skipped it. `pp setup` offers each channel of `channels/` and runs its `setup` before turning it on; a channel that ships as an extension in `kit/` is listed at the guide's end, in "What it can do" (and offered there when it is marked suggested) ([kit/README.md](../kit/README.md)); the core itself knows no channel by name. Telegram's is the example.
 
 **Piloting the agent.** Your owner may want to stop a run, start a fresh conversation or store a key from their phone. Run the command in `PI_PERSONAL_REMOTE` (a JSON array: run its first element with the others as arguments, then your words, never through a shell) with one of these, and show its output, which is short and plain, for a phone:
 
@@ -111,7 +111,7 @@ It receives these environment variables:
 | `restart` | restart the agent's terminal (your channel keeps running) |
 | `login <provider>` | store an API key for a provider: the key on standard input |
 | `secret set <name>` | store a secret for the agent's channels: the value on standard input |
-| `kit <words...>` | the kit's own commands, when one is installed |
+| `ext [on\|off <name>]` | its extensions, on or off; turn one on (with what it needs) or off. When what pi loads changes, the agent restarts at once; a channel cannot turn itself off |
 | `help` | the list |
 
 Everything after `--` is taken as it is: a word that looks like an option (`--help`) is a word. `answer` joins the words after the question's id with one space: pass the text as one word to keep its line breaks. Anything else is refused with the list (exit code 2); exit code 1 is a failure, said in one line. For `interrupt` and `answer`, set `PI_PERSONAL_REMOTE_ID` to your own id for the request (Telegram: `tg-<update_id>`): a request you fetch twice is then done once. Which person may pilot the agent is yours to decide: the core does not check. Obey only the owner, as your channel knows them, in a message of their own (not forwarded), and pass nothing of it to the agent.

@@ -1,12 +1,12 @@
 // Piloting from a channel: `pp remote <agent> -- <command>`, run by a channel (the fake one) through the command
 // Pi-Personal gives it (PI_PERSONAL_REMOTE). Every command, what is refused, words after "--" taken as they are, a key
-// stored without a terminal and used by the running agent at once, a secret that appears nowhere else, and the kit's door.
+// stored without a terminal and used by the running agent at once, a secret that appears nowhere else, and the extensions (test/kit.test.ts has the shipped ones).
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as port from "../core/port.ts";
-import { ASKER, type Env, ROOT, run, setup, sleep } from "./helpers.ts";
+import { ASKER, type Env, ROOT, setup, sleep } from "./helpers.ts";
 
 let t: Env;
 const RIGHT = "sk-remote-right-7f3a9c";
@@ -174,7 +174,7 @@ test("status, model and thinking without a value, and help: short plain answers;
 	assert.match((await t.cli("thinking", "main")).stdout, /^not set: [^\n]*\n$/, "at the machine, no such line");
 	const h = await pilot(["help"]);
 	assert.equal(h.code, 0);
-	for (const w of ["interrupt", "answer <id> <text...>", "new", "model [provider/id]", "thinking [level]", "status", "restart", "login <provider>", "secret set <name>", "kit <words...>", "help"]) assert.ok(h.stdout.includes(`  ${w} `), w);
+	for (const w of ["interrupt", "answer <id> <text...>", "new", "model [provider/id]", "thinking [level]", "status", "restart", "login <provider>", "secret set <name>", "ext [on|off <name>]", "help"]) assert.ok(h.stdout.includes(`  ${w} `), w);
 });
 
 test("what a channel is told names no command to type at the machine", async () => {
@@ -237,33 +237,22 @@ test("restart, model, thinking and new restart the agent's terminal only; the ch
 	assert.match(ok.stdout, /echo: still there\?/);
 });
 
-test("kit: without a kit, it says none is installed; with one, pp kit and remote run it with the agent's environment", async () => {
-	const none = await pilot(["kit", "install", "voice"]);
-	assert.equal(none.code, 1);
-	assert.match(none.stdout, /^no kit is installed with this Pi-Personal \(.*kit\/kit\.ts is missing\)$/m);
-	// An installation with a kit: the same core, beside a kit folder.
-	const inst = path.join(t.dir, "inst");
-	fs.mkdirSync(path.join(inst, "kit"), { recursive: true });
-	fs.cpSync(path.join(ROOT, "core"), path.join(inst, "core"), { recursive: true });
-	fs.copyFileSync(path.join(ROOT, "package.json"), path.join(inst, "package.json"));
-	for (const d of ["node_modules", "channels", "docs"]) fs.symlinkSync(path.join(ROOT, d), path.join(inst, d));
-	fs.writeFileSync(
-		path.join(inst, "kit", "kit.ts"),
-		`const e = process.env;\nconsole.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), agent: e.PI_PERSONAL_AGENT, port: e.PI_PERSONAL_PORT, secrets: e.PI_PERSONAL_SECRETS, state: e.PI_PERSONAL_STATE, folder: e.PI_PERSONAL_FOLDER, remote: JSON.parse(e.PI_PERSONAL_REMOTE ?? "null") }));\n`,
-	);
-	const cli = path.join(inst, "core", "cli.ts");
-	const want = {
-		cwd: fs.realpathSync(folder()),
-		agent: "main",
-		port: P(),
-		secrets: path.join(t.home, "agents", "main", "secrets"),
-		state: path.join(t.home, "agents", "main", "extensions"),
-		folder: folder(),
-		// The core finds itself by its real path: on macOS /tmp is a link to /private/tmp.
-		remote: [process.execPath, fs.realpathSync(cli), "--home", t.home, "remote", "main", "--"],
-	};
-	const direct = await run(process.execPath, [cli, "kit", "main", "install", "voice", "--force"], { env: t.env });
-	assert.deepEqual(JSON.parse(direct.stdout), { args: ["install", "voice", "--force"], ...want });
-	const remote = await run(process.execPath, [cli, "--home", t.home, "remote", "main", "--", "kit", "list", "--json"], { env: t.env });
-	assert.deepEqual(JSON.parse(remote.stdout), { args: ["list", "--json"], ...want });
+test("ext is on the list; the kit's former door is gone; one of pi's own turned off and on from the phone applies at once", async () => {
+	const help = await pilot(["help"]);
+	assert.match(help.stdout, /^ {2}ext \[on\|off <name>\] {5}its extensions, on or off; turn one on or off$/m);
+	const kit = await pilot(["kit", "list"]);
+	assert.equal(kit.code, 2);
+	assert.match(kit.stderr, /^"kit list" is not a command here\.\npp remote <agent> -- <command>:/);
+	const list = await pilot(["ext"]);
+	assert.equal(list.code, 0, list.stderr);
+	assert.match(list.stdout, /^on {3}asker {2}extension$/m);
+	// The agent restarts with the change: the person on the phone has no second command to type.
+	for (const [verb, said] of [["off", "restarted without it"], ["on", "restarted to load it"]]) {
+		const from = port.end(P());
+		const r = await pilot(["ext", verb, "asker"]);
+		assert.equal(r.code, 0, r.stderr);
+		assert.equal(r.stdout, `asker is ${verb} for main\nmain: ${said}; pi is ready\n`);
+		assert.ok(port.events(P(), from).events.some((e) => e.type === "restarted" && !e.channel), verb);
+	}
+	assert.match((await pilot(["ext"])).stdout, /^on {3}asker {2}extension$/m);
 });

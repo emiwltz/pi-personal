@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { after, before, test } from "node:test";
 import * as port from "../core/port.ts";
-import { type Env, ROOT, setup, sleep } from "./helpers.ts";
+import { type Env, installation, ROOT, setup, sleep } from "./helpers.ts";
 
 let t: Env;
 before(async () => {
@@ -18,10 +18,10 @@ before(async () => {
 });
 after(async () => t?.close());
 
-/** Run the command line with these lines as the answers to its questions. */
-function answered(args: string[], answers: string[], env: NodeJS.ProcessEnv = t.env): Promise<{ code: number; out: string }> {
+/** Run the command line (of this installation, or of another) with these lines as the answers to its questions. */
+function answered(args: string[], answers: string[], env: NodeJS.ProcessEnv = t.env, root = ROOT): Promise<{ code: number; out: string }> {
 	return new Promise((resolve) => {
-		const p = spawn(process.execPath, [path.join(ROOT, "core", "cli.ts"), ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
+		const p = spawn(process.execPath, [path.join(root, "core", "cli.ts"), ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
 		let out = "";
 		p.stdout.on("data", (d) => (out += d));
 		p.stderr.on("data", (d) => (out += d));
@@ -59,9 +59,11 @@ test("pp setup: keeps the connected provider, creates main with pi's model, star
 	assert.equal(JSON.parse(fs.readFileSync(path.join(t.env.HOME ?? "", "pi-personal", "main", "pi-personal.json"), "utf8")).model, "fake/echo-1");
 });
 
-test("pp setup again: everything is kept, nothing is asked twice but the optional steps", async () => {
-	const r = await answered(["setup"], ["", "n"]); // Telegram later · no login service
+test("pp setup again: everything is kept, nothing is asked twice but the optional steps; with no extension that ships, it does not speak of them", async () => {
+	// From an installation with no kit/ at all, whatever this source holds.
+	const r = await answered(["setup"], ["", "n"], t.env, installation(t, undefined, "bare").root); // Telegram later · no login service
 	assert.equal(r.code, 0, r.out);
+	assert.doesNotMatch(r.out, /What it can do/);
 	assert.match(r.out, /✔ main {2}fake\/echo-1/);
 	assert.doesNotMatch(r.out, /Name your agent/);
 });
@@ -126,4 +128,37 @@ test("pp setup's menu, at a terminal: a new model restarts the agent's terminal 
 	const r = await t.cli("send", "main", "which model now?", "--wait", "--timeout", "60");
 	assert.equal(r.stdout.trim(), "echo: which model now?", r.stderr);
 	assert.equal(t.model.requests.at(-1)!.model, "echo-2");
+});
+
+// Last: from here the agent runs from another installation, one with a kit.
+test("pp setup with extensions that ship: what it can do, the suggested ones offered together; Later changes nothing, Enter turns them on", async () => {
+	const inst = installation(t, [path.join(ROOT, "test", "kit", "example")]);
+	assert.equal((await inst.cli(["secret", "set", "main", "example-word"], { input: "a-word\n" })).code, 0);
+	const pi = path.join(t.env.HOME ?? "", "pi-personal", "main", ".pi", "settings.json");
+	const packages = () => (fs.existsSync(pi) ? (JSON.parse(fs.readFileSync(pi, "utf8")).packages ?? []) : []).map((p: string) => path.basename(p));
+	const later = await answered(["setup"], ["", "n", "2"], t.env, inst.root); // Telegram later · no login service · Later
+	assert.equal(later.code, 0, later.out);
+	assert.match(later.out, /◆ {2}Stay alive {2}5\/5[\s\S]*◆ {2}What it can do\n[^\n]*○ example {2}An example: your agent can say a word you chose\n[\s\S]*Turn on example\?\n[^\n]*1\. Yes, turn on: example\n[^\n]*2\. Later/);
+	assert.match(later.out, /Any of them, any time: pp ext on <name>, or Extensions in pp\./);
+	assert.match(later.out, /◇ {2}none on yet: pp setup offers them again\n/);
+	// One that is not suggested is listed, never offered: the guide does not promise to offer it again.
+	const plain = installation(t, [path.join(ROOT, "test", "kit", "example")], "plain");
+	const card = path.join(plain.root, "kit", "example", "package.json");
+	const { suggested: _s, ...rest } = JSON.parse(fs.readFileSync(card, "utf8"))["pi-personal"];
+	fs.writeFileSync(card, JSON.stringify({ ...JSON.parse(fs.readFileSync(card, "utf8")), "pi-personal": rest }));
+	const listed = await answered(["setup"], ["", "n"], t.env, plain.root);
+	assert.equal(listed.code, 0, listed.out);
+	assert.match(listed.out, /○ example {2}An example[\s\S]*◇ {2}none on yet\n/);
+	assert.doesNotMatch(listed.out, /Turn on example\?|offers them again/);
+	assert.deepEqual(packages(), []);
+	const from = port.end(t.portOf("main"));
+	const yes = await answered(["setup"], ["", "n", ""], t.env, inst.root);
+	assert.equal(yes.code, 0, yes.out);
+	assert.match(yes.out, /✔ example is on: An example: your agent can say a word you chose/);
+	assert.match(yes.out, /◇ {2}on: example/);
+	assert.deepEqual(packages(), ["example"]);
+	assert.ok(port.events(t.portOf("main"), from).events.some((e) => e.type === "restarted" && e.reason === "extensions turned on by the guide"));
+	const again = await answered(["setup"], ["", "n"], t.env, inst.root); // nothing more to ask: example is on
+	assert.equal(again.code, 0, again.out);
+	assert.match(again.out, /● example {2}An example/);
 });

@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as port from "../core/port.ts";
-import { type Env, ROOT, setup, sleep } from "./helpers.ts";
+import { type Env, installation, ROOT, setup, sleep } from "./helpers.ts";
 
 let t: Env;
 before(async () => {
@@ -99,6 +99,66 @@ test("pp in a terminal: the agent and a menu of what can be done; Enter opens it
 		assert.equal(JSON.parse((await t.cli("status", "main", "--json")).stdout).running, true, "leaving pp leaves the agent running");
 	} finally {
 		term.kill();
+	}
+});
+
+test("the Extensions screen lists an extension that ships with Pi-Personal, off, with the line written for the person; on, it says what to do when its check fails, what it turned on first and its notes, and the agent restarts on leaving when what pi loads changed, a needed one's too", { skip: process.platform !== "linux" && "script(1) is driven this way on Linux" }, async () => {
+	const inst = installation(t, [path.join(ROOT, "test", "kit", "example")]);
+	// zed: a channel alone, which needs the example (which brings pi a tool).
+	const zed = path.join(inst.root, "kit", "zed");
+	fs.mkdirSync(zed);
+	fs.writeFileSync(path.join(zed, "package.json"), JSON.stringify({ name: "zed", private: true, type: "module", description: "A channel that needs the example", "pi-personal": { channel: true, needs: ["example"] } }));
+	const lost = path.join(t.dir, "zed-lost-its-key");
+	fs.writeFileSync(path.join(zed, "zed.ts"), `import * as fs from "node:fs";\nif (process.argv[2] === "check") console.log(fs.existsSync(${JSON.stringify(lost)}) ? "FAIL  zed lost its key" : "ok    ready");\nelse setInterval(() => {}, 1 << 30);\n`);
+	const term = spawn("script", ["-qfec", `stty cols 100 rows 30; '${process.execPath}' '${path.join(inst.root, "core", "cli.ts")}'`, "/dev/null"], { env: t.env, stdio: ["pipe", "pipe", "pipe"] });
+	let screen = "";
+	term.stdout!.on("data", (d) => (screen += d.toString()));
+	const see = async (re: RegExp, from = 0, ms = 30_000) => {
+		const shown = () => screen.slice(from).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+		for (const end = Date.now() + ms; !re.test(shown()); await sleep(100)) if (Date.now() > end) throw new Error(`not seen: ${re}\n--- screen ---\n${shown()}`);
+	};
+	try {
+		await see(/Open main/);
+		const mark = screen.length;
+		term.stdin!.write("e");
+		await see(/pp › Extensions[^]*◆ example\s+○ off/, mark);
+		await see(/ships with Pi-Personal[^]*An example: your agent can say a word/, mark);
+		// Its check fails: the one thing to do is shown, and nothing restarts.
+		let at = screen.length;
+		term.stdin!.write(" ");
+		await see(/example stays off; nothing was changed:[^]*no word yet: send one with \/secret example-word/, at);
+		term.stdin!.write("x"); // any key puts it away
+		assert.equal((await inst.cli(["secret", "set", "main", "example-word"], { input: "a-word\n" })).code, 0);
+		// zed is a channel alone, but turning it on turns on the example first: what pi loads changed.
+		at = screen.length;
+		term.stdin!.write("j");
+		await see(/▌◆ zed/, at);
+		at = screen.length;
+		term.stdin!.write(" ");
+		await see(/zed is on: A channel that needs the example[^]*first example: zed needs it[^]*ask your agent to say the word/, at);
+		await see(/main restarts when you lea/, at); // the line is cut at this width
+		const before = started("main");
+		at = screen.length;
+		term.stdin!.write("x");
+		term.stdin!.write("\x1b");
+		await see(/Open main/, at, 90_000);
+		assert.ok(started("main") > before, "the agent restarted with what changed");
+		// Later its check fails: Check everything names it, and Enter goes where a shipped channel is turned off and on.
+		fs.writeFileSync(lost, "");
+		const checks = JSON.parse((await inst.cli(["doctor", "--json"])).stdout) as { what: string }[];
+		const n = checks.findIndex((x) => /channel zed/.test(x.what));
+		assert.ok(n >= 0, "doctor runs its check");
+		at = screen.length;
+		term.stdin!.write("d");
+		await see(/to fix/, at, 60_000);
+		for (let k = 0; k < n; k++) term.stdin!.write("j");
+		await see(/› ✗ channel zed: zed lost its key/, at);
+		at = screen.length;
+		term.stdin!.write("\r");
+		await see(/Check everything › Extensions/, at);
+	} finally {
+		term.kill();
+		for (const name of ["zed", "example"]) assert.equal((await inst.cli(["ext", "off", "main", name])).code, 0, name);
 	}
 });
 

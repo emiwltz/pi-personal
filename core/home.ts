@@ -120,7 +120,7 @@ type Act =
 	| { open: Pane } // a screen over this one; Esc comes back
 	| { back: true }
 	| { ask: string[]; yes: () => Act | undefined } // a window: y does it, any other key does not
-	| { work: string; pp: string[]; then?: (ok: boolean) => Act | undefined } // pp's own command, quietly, while a star is lit; what it says is shown
+	| { work: string; pp: string[]; then?: (ok: boolean, out: string) => Act | undefined } // pp's own command, quietly, while a star is lit; what it says is shown
 	| { out: () => Promise<number | void> } // something on the normal screen (pi's own, a step of the guide); a number ends pp
 	| { quit: true }
 	| "done"; // the key was used: nothing else to do
@@ -149,7 +149,7 @@ const aside = (l: screen.Look, show: () => unknown) => async () => {
 	await back(l);
 	screen.fullScreen(true);
 };
-const KIND = { package: "▣", extension: "◈", skill: "◇" };
+const KIND = { shipped: "◆", package: "▣", extension: "◈", skill: "◇" };
 const THINKS: Record<string, string> = {
 	off: "no reasoning: fastest, cheapest",
 	minimal: "a glance before answering",
@@ -357,12 +357,16 @@ function extPane(c: Ctx, name: string): Pane {
 	let i = 0;
 	let q: string | undefined; // being typed: keeps the ones that have it
 	let changed = false; // something was turned on, off, added or removed: the agent restarts when this screen is left
+	let told: string[] = []; // what `pp ext` said under its first line (what to do, what it needed, its notes): shown until a key
 	let win: { input: string; every: boolean; found?: { name: string; description: string; version: string }[] | string; searched?: string; j: number } | undefined;
 	const rows = () => (c.exts(name) ?? []).filter((x) => !q || `${x.name} ${x.description ?? ""}`.toLowerCase().includes(q.toLowerCase()));
 	const failing = (x: Extension) => x.kind === "extension" && (rowOf(c, name)?.s?.safeMode?.broken ?? []).includes(x.name);
 	const state = (x: Extension) => (failing(x) ? screen.broken(l, "✗ fails") : x.on ? screen.alive(l, "● on") : screen.second(l, "○ off"));
-	const done = (ok: boolean): undefined => {
-		if (ok) changed = true;
+	// pp says when the agent must restart to take what changed ("takes it at its next start"): a shipped channel alone
+	// starts or stops at once, and what pi loads waits for the restart, the needed ones' too.
+	const done = (ok: boolean, out = ""): undefined => {
+		if (ok && out.includes(" takes it at its next start")) changed = true;
+		told = out.split("\n").filter((s) => s.startsWith("  ")).map((s) => s.trim());
 		return undefined;
 	};
 	const where = (x: Extension) => (x.every ? "every agent" : name);
@@ -382,7 +386,8 @@ function extPane(c: Ctx, name: string): Pane {
 			}
 			const x = all[i];
 			if (w < 92 || !x) return screen.frame(l, `what ${name} can do`, w, h, left);
-			const right = [` ${screen.bright(l, x.name, true)}${x.version ? screen.second(l, `  ${x.version}`) : ""}`, screen.second(l, ` ${x.kind}, for ${where(x)}`), screen.faint(l, ` ${x.source ?? tilde(x.path)}`), ""];
+			const kind = x.kind === "shipped" ? [screen.second(l, ` ships with ${PRODUCT}`)] : [screen.second(l, ` ${x.kind}, for ${where(x)}`), screen.faint(l, ` ${x.source ?? tilde(x.path)}`)];
+			const right = [` ${screen.bright(l, x.name, true)}${x.version ? screen.second(l, `  ${x.version}`) : ""}`, ...kind, ""];
 			for (const s of wrap(x.description ?? "", w - lw - 6)) right.push(` ${s}`);
 			if (failing(x)) right.push("", screen.broken(l, " ✗ It does not load: safe mode keeps it off."), screen.faint(l, " Fix it in its folder, or turn it off."));
 			right.push("", screen.faint(l, ` space ${x.on ? "turns it off" : "turns it on"}${x.kind === "package" ? " · u updates · d removes" : ""}`));
@@ -393,6 +398,11 @@ function extPane(c: Ctx, name: string): Pane {
 				? [["type", "a source or words"], ["enter", win.found && win.input === win.searched ? "install" : "add or search"], ["↑↓", "a result"], ["tab", "this agent / every agent"], ["esc", "cancel"]]
 				: [["space", "on / off"], ["+", "add"], ["u", "update"], ["d", "remove"], ["/", "search"], ["esc", "back"]],
 		window: (most) => {
+			if (!win && told.length) {
+				const w = Math.min(72, most);
+				const lines = ["", ...told.flatMap((s) => wrap(s, w - 4).map((x) => ` ${x}`)), "", screen.faint(l, " any key puts this away")];
+				return screen.frame(l, "", w, lines.length + 2, lines, true);
+			}
 			if (!win) return undefined;
 			const w = Math.min(66, most);
 			const lines = [screen.faint(l, " npm:<name>, git:<repo>, a folder: added as it is."), screen.faint(l, " Other words: a search in pi's package gallery."), "", ` ${screen.yours(l, "›")} ${win.input}${screen.yours(l, "▏")}`, ""];
@@ -403,6 +413,10 @@ function extPane(c: Ctx, name: string): Pane {
 			return screen.frame(l, "add", w, lines.length + 2, lines, true);
 		},
 		key: (k) => {
+			if (told.length) {
+				told = []; // any key puts the window away
+				return "done";
+			}
 			if (win) {
 				const found = Array.isArray(win.found) ? win.found : [];
 				if (k === "esc") win = undefined;
@@ -574,8 +588,9 @@ function doctorPane(c: Ctx, name: string): Pane {
 	run();
 	/** Where a problem is fixed: the screen that changes what it is about, opened only on Enter (some start pi). */
 	const fix = (ch: Check): (() => Pane) | undefined => {
-		const m = /^agent (\S+): (extension|safe mode|model|channel)/.exec(ch.what);
-		if (m) return () => (m[2] === "model" ? modelPane(c, m[1]) : m[2] === "channel" ? settingsPane(c, m[1]) : extPane(c, m[1]));
+		// A channel that ships as an extension is turned off and on where extensions are.
+		const m = /^agent (\S+): (extension|safe mode|model|channel)(?: ([a-z0-9-]+))?/.exec(ch.what);
+		if (m) return () => (m[2] === "model" ? modelPane(c, m[1]) : m[2] === "channel" && !agents.kit().some((k) => k.name === m[3]) ? settingsPane(c, m[1]) : extPane(c, m[1]));
 		if (ch.topic === "Coming back by itself") return () => settingsPane(c, name);
 	};
 	return {
@@ -751,7 +766,7 @@ async function loop(version: string): Promise<number> {
 					note = r.ok ? screen.alive(l, `✓ ${r.said}`) : screen.broken(l, `✘ ${r.said}`);
 					snap = await snapshot();
 					reload(chosen);
-					const next = a.then?.(r.ok);
+					const next = a.then?.(r.ok, r.out);
 					if (next && next !== "done" && ("open" in next || "back" in next || "ask" in next || "work" in next)) apply(next);
 				});
 			} else return a;

@@ -202,3 +202,22 @@ test("if that Node has moved, the shim falls back to the Node on the PATH", asyn
 	assert.equal(r.code, 0, r.out);
 	assert.match(r.out, /Pi-Personal \d+\.\d+\.\d+/);
 });
+
+test("npm test runs the shipped extensions' tests too, and still runs without a kit/", async () => {
+	const script: string = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).scripts.test;
+	const dir = path.join(t.dir, "npm-test");
+	const write = (file: string, text: string) => {
+		fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+		fs.writeFileSync(path.join(dir, file), text);
+	};
+	const mark = (name: string) => `import { test } from "node:test";\nimport * as fs from "node:fs";\ntest("${name}", () => fs.writeFileSync(${JSON.stringify(path.join(dir, name))}, ""));\n`;
+	write("test/core.test.ts", mark("core-ran"));
+	// Run as npm runs it: by sh, outside this test runner (which a child would otherwise report to).
+	const { NODE_TEST_CONTEXT: _, ...env } = t.env;
+	const npm = () => run("sh", ["-c", script], { cwd: dir, env, timeout: 60_000 });
+	await npm(); // without kit/: fails if node --test does not run
+	assert.ok(fs.existsSync(path.join(dir, "core-ran")));
+	write("kit/demo/test/demo.test.ts", mark("kit-ran"));
+	await npm();
+	assert.ok(fs.existsSync(path.join(dir, "kit-ran")));
+});

@@ -179,11 +179,11 @@ test("an extension that makes pi exit while loading, without a name: safe mode a
 });
 
 test("a broken channel entry is set aside and reported; the agent still starts", async () => {
-	settings({ channels: { Mail: {}, discord: {} } });
+	settings({ channels: { Mail: {}, matrix: {} } });
 	await restartAndWait();
 	const s = await t.cli("status", "main");
 	assert.match(s.stdout, /SETTINGS: .*"Mail" is not a valid channel name/);
-	assert.match(s.stdout, /SETTINGS: .*channel "discord" has no command/);
+	assert.match(s.stdout, /SETTINGS: .*channel "matrix" has no command/);
 	assert.equal((await t.cli("send", "main", "fine anyway", "--wait", "--timeout", "30")).stdout.trim(), "echo: fine anyway");
 	settings({ channels: {} });
 });

@@ -110,7 +110,7 @@ main() {
   # ---- Pi-Personal and its pinned pi ------------------------------------------------------------------------------
   say "Installing Pi-Personal into $DEST..."
   mkdir -p "$STAGE"
-  for f in core channels docs package.json package-lock.json README.md LICENSE install.sh; do
+  for f in core channels kit docs package.json package-lock.json README.md LICENSE install.sh; do
     if [ -e "$SRC/$f" ]; then cp -R "$SRC/$f" "$STAGE/"; fi
   done
   (cd "$STAGE" && PATH="$NPM_PATH:$PATH" NPM_CONFIG_UPDATE_NOTIFIER=false npm ci --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error) || fail "npm could not install pi"

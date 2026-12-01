@@ -1,0 +1,12 @@
+{
+  "name": "example",
+  "private": true,
+  "type": "module",
+  "description": "An example: your agent can say a word you chose",
+  "pi": {
+    "extensions": ["./extension.ts"]
+  },
+  "pi-personal": {
+    "suggested": true
+  }
+}

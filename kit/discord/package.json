@@ -1,0 +1,7 @@
+{
+	"name": "discord",
+	"private": true,
+	"type": "module",
+	"description": "Talk to your agent from Discord",
+	"pi-personal": { "channel": true }
+}

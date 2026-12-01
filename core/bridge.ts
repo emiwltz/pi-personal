@@ -20,9 +20,10 @@
 // Told without waking: a port message with `wake: false` starts no run. Its text is said to its conversation as soon as
 //      it is seen (a reminder is on time), and what the conversation keeps of it (its text, or its `note`) is stored when
 //      pi is idle, as an entry of its own (customType "pi-personal.note") that never opens a run nor answers one.
-// Safe mode: pi records in the conversation that the tools of the extensions turned off were removed, and keeps them
-//      off at later starts even once they load again. The bridge writes down which (pi-personal.tools-off) and turns
-//      them on again at the first start out of safe mode.
+// Tools back: pi records in the conversation that a tool was removed when its extension was not loaded (safe mode, an
+//      extension or package turned off or removed), and keeps it off at later starts even once it loads again. Before
+//      each run the bridge notes which (pi-personal.tools-off) and, at each start, turns on the noted ones that load
+//      again. A tool turned off while its extension was loaded (the owner's choice, with pi's own means) is never noted.
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -39,8 +40,8 @@ const WHO = "pi-personal.who"; // on pi's bus: an extension asks who the open ru
 const ATTACH = "attach_file"; // the bridge's tool: a file for the person the run answers; a success counts as a reply
 const INTERRUPT = "pi-personal.interrupt"; // on pi's bus: the run is being stopped; extensions stop work of their own
 const ASK = "pi-personal.ask"; // on pi's bus: an extension asks the owner a question
-const TOOLS_OFF = "pi-personal.tools-off"; // safe mode: the tools the conversation declares and pi does not have now
-const TOOLS_ON = "pi-personal.tools-on"; // out of safe mode: those tools were turned on again
+const TOOLS_OFF = "pi-personal.tools-off"; // the tools pi dropped from the conversation because they were not loaded
+const TOOLS_ON = "pi-personal.tools-on"; // none any more: every tool noted has loaded again (or was turned off by choice)
 const TOOLS_BACK_MS = 60_000; // how long tools that were off are looked for after a start (MCP tools register late)
 const ASK_MS = 5 * 60_000; // how long a question waits by default
 const TITLE_MAX = 4000; // an approval must be able to show what is approved
@@ -210,8 +211,7 @@ function declaredTools(branch: Entry[]): string[] {
 	return [...tools];
 }
 
-/** The tools safe mode turned off, while no start out of it has turned them on again (the last TOOLS_OFF, not followed
- * by a TOOLS_ON). */
+/** The tools noted as dropped because they were not loaded: the last TOOLS_OFF, unless a TOOLS_ON follows it. */
 function toolsOff(branch: Entry[]): string[] {
 	for (const e of [...branch].reverse()) {
 		if (isMark(e, TOOLS_ON)) return [];
@@ -315,8 +315,7 @@ export default function bridge(pi: ExtensionAPI) {
 	const toldBlocked = new Set<string>(); // messages already told that the agent waits in its terminal: once each
 	let alone = 0; // since when the agent has been seen waiting in its terminal only
 	const early: (() => void)[] = []; // questions asked before the session started
-	let toolsBack: { names: string[]; until: number } | undefined; // tools safe mode turned off, to turn on as they register
-	let toolsOpen = false; // a TOOLS_OFF entry waits for its TOOLS_ON
+	let toolsBack: { names: string[]; until: number } | undefined; // noted tools, to turn on as they register
 	let watcher: fs.FSWatcher | undefined;
 	let timer: NodeJS.Timeout | undefined;
 	let soon: NodeJS.Timeout | undefined;
@@ -699,7 +698,7 @@ export default function bridge(pi: ExtensionAPI) {
 		}
 	});
 
-	/** Out of safe mode: turn on again the tools it turned off, as each registers (MCP tools come late), for a minute. */
+	/** Turn on again the noted tools, as each registers (MCP tools come late), for a minute. */
 	const turnToolsOn = guarded("tools", () => {
 		if (!toolsBack) return;
 		if (Date.now() > toolsBack.until) return void (toolsBack = undefined);
@@ -711,30 +710,27 @@ export default function bridge(pi: ExtensionAPI) {
 		pi.setActiveTools([...active, ...back]);
 	});
 
-	/**
-	 * In safe mode, write down the tools the conversation declares and pi does not have (their extension is off): pi
-	 * records them as removed at the next request and keeps them off afterwards, even once they load again. Out of safe
-	 * mode, while that note is open, turn them on again. Its own guard: trouble here never keeps the session from starting.
-	 */
+	/** At each start, turn on again the noted tools that load again. Its own guard: trouble here never keeps the session
+	 * from starting. */
 	const toolsAtStart = guarded("tools", (c: ExtensionContext) => {
-		const branch = c.sessionManager.getBranch() as unknown as Entry[];
-		const off = toolsOff(branch);
-		toolsBack = undefined;
-		toolsOpen = !safeMode && off.length > 0; // closed only by a start out of safe mode
-		if (safeMode) {
-			const have = new Set(pi.getAllTools().map((t) => t.name));
-			const names = [...new Set([...off, ...declaredTools(branch).filter((n) => !have.has(n))])];
-			if (names.length > off.length) pi.appendEntry(TOOLS_OFF, { names });
-		} else if (off.length) {
-			toolsBack = { names: off, until: Date.now() + TOOLS_BACK_MS };
-			turnToolsOn();
-		}
+		const off = toolsOff(c.sessionManager.getBranch() as unknown as Entry[]);
+		toolsBack = off.length ? { names: off, until: Date.now() + TOOLS_BACK_MS } : undefined;
+		turnToolsOn();
 	});
-	/** The first run out of safe mode declared those tools again in its request: the note is closed. */
-	const toolsSettled = guarded("tools", () => {
-		if (!toolsOpen) return;
-		toolsOpen = false;
-		pi.appendEntry(TOOLS_ON, {});
+	/**
+	 * At the start of each run, before pi saves what it declares: a tool the conversation declares and pi does not have
+	 * now is about to be recorded as removed, and kept off afterwards. Note it, with the noted ones still not there. A
+	 * noted tool that is there now leaves the note: it was turned on at the start (or registered late, and pi turned it on
+	 * itself), so if it is off, its owner turned it off since. It leaves only once the run is over (`settled`), after pi
+	 * saved that it is declared again: a crash in between keeps it noted. Written only when the list changes.
+	 */
+	const toolsNoted = guarded("tools", (settled: boolean) => {
+		const branch = (ctx?.sessionManager.getBranch() ?? []) as unknown as Entry[];
+		const have = new Set(pi.getAllTools().map((t) => t.name));
+		const off = toolsOff(branch);
+		const open = [...new Set([...off, ...declaredTools(branch)])].filter((n) => !have.has(n) || (!settled && off.includes(n)));
+		if (open.length === off.length && open.every((n) => off.includes(n))) return;
+		pi.appendEntry(open.length ? TOOLS_OFF : TOOLS_ON, open.length ? { names: open } : {});
 	});
 
 	const tick = guarded("tick", () => {
@@ -923,6 +919,7 @@ export default function bridge(pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_start", async (_event, c) => {
+		toolsNoted(false);
 		starting = 0;
 		if (halt) {
 			halt = false;
@@ -935,7 +932,7 @@ export default function bridge(pi: ExtensionAPI) {
 
 	pi.on("agent_settled", async (event) => {
 		guarded("agent_settled", () => {
-			toolsSettled();
+			toolsNoted(true);
 			working = false;
 			starting = 0;
 			halt = false;

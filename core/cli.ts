@@ -12,7 +12,7 @@ import * as herdr from "./herdr.ts";
 import { COMMAND, ENV, PRODUCT, SLUG } from "./name.ts";
 import { ago, defaultFolderParent, home, piDir, privateDir, repository, ROOT, tilde, version } from "./paths.ts";
 import * as port from "./port.ts";
-import { channelProgram, checkExtension, checkModel, dryStart, extensionPath, foundExtensions, kitProgram, lockFile, lockHolder, piCli, piPackage, runForever } from "./runner.ts";
+import { channelProgram, checkExtension, checkModel, dryStart, extensionPath, foundExtensions, lockFile, lockHolder, piCli, piPackage, runForever } from "./runner.ts";
 
 const VERSION = version();
 
@@ -52,8 +52,9 @@ Manage
   new [agent]                     a fresh conversation (the old ones stay; pi's /resume lists them)
   model [agent] [provider/id]     the model it runs with; given one, it changes to it (its run goes on)
   thinking [agent] [level]        how much it thinks: ${agents.THINKING.join(", ")}
-  ext [agent]                     its extensions, packages and skills, on or off (pi loads them; ${COMMAND} shows them too)
-  ext on|off [agent] <name>       turn one on or off (from its next start: ${COMMAND} restart)
+  ext [agent]                     its extensions, on or off: those that ship with ${PRODUCT}, and pi's packages,
+                                  extensions and skills (${COMMAND} shows them too)
+  ext on|off [agent] <name>       turn one on or off, with what it needs (pi's: from its next start, ${COMMAND} restart)
   ext add [agent] <source> [--all]
                                   add a pi package: npm:<name>, git:<repo>, a folder (--all: for every agent)
   ext rm|update [agent] <name>    remove or update a package (update alone: all of them)
@@ -76,7 +77,6 @@ Advanced
   follow [agent]                  print everything it does, as it happens
   log [agent]                     the keeper's log: every start, exit and restart, and why
   secret set [agent] <key>        store a secret for its channels (typed or piped, never shown)
-  kit [agent] <words...>          the kit's own commands, when a kit is installed with ${PRODUCT}
   remote <agent> -- <command...>  the commands a channel runs for its owner ("remote <agent> -- help" lists them)
   ext check [agent] [extension]   whether pi loads its extensions, without starting it
   pi <args...>                    ${PRODUCT}'s own pi, with the settings all agents share
@@ -100,9 +100,9 @@ function parse(argv: string[]) {
 	let rest: string[] | undefined;
 	for (let i = 0; i < argv.length; i++) {
 		const a = argv[i];
-		// pi's, a channel's and the kit's own commands: everything after belongs to them, options included (--help too).
+		// pi's and a channel's own commands: everything after belongs to them, options included (--help too).
 		if ((pos[0] === "pi" || pos[0] === "login") && pos.length === 1) break;
-		if ((pos[0] === "channel" && pos.length === 3 && pos[1] !== "add" && pos[1] !== "remove") || (pos[0] === "kit" && pos.length === 1)) {
+		if (pos[0] === "channel" && pos.length === 3 && pos[1] !== "add" && pos[1] !== "remove") {
 			rest = argv[i] === "--" ? argv.slice(i + 1) : argv.slice(i);
 			break;
 		}
@@ -537,14 +537,94 @@ async function storeSecret(name: string, key: string | undefined): Promise<numbe
 	return 0;
 }
 
-/** The kit, a door and not an ability: run with the agent's environment when one is installed, whatever it does. */
-function kit(name: string, words: string[]): number {
-	const p = kitProgram(agents.loadRecord(name));
-	if (!p) {
-		console.log(`no kit is installed with this ${PRODUCT} (${path.join(ROOT, "kit", "kit.ts")} is missing)`);
-		return 1;
+/**
+ * ext: what pi loads for an agent (the extensions in its folder, the packages and skills of its settings and of every
+ * agent's), and the extensions that ship with Pi-Personal (kit/), on or off. pi's own are turned on or off as `pi
+ * config` does, and added, removed and updated by pi's own commands; a shipped one is checked, then plugged with what
+ * it needs (extensions.ts). Run by `pp ext`, by a channel (`remote`: list, on, off) and by the home screen.
+ */
+async function ext(verb: string, name: string, words: string[], opt: Record<string, string | true>): Promise<number> {
+	const json = !!opt.json;
+	const extensions = await import("./extensions.ts");
+	const agent = agents.load(name);
+	if (verb === "check") {
+		if (words[0]) {
+			const r = { name: words[0], ...checkExtension(agent, words[0]) };
+			out(json, [r], () => (r.ok ? `${r.name}: loads` : `${r.name}: FAILS: ${"error" in r ? r.error : ""}`));
+			return r.ok ? 0 : 1;
+		}
+		const rows = foundExtensions(agent).map((x) => ({ name: x, path: extensionPath(agent, x) }));
+		const d = dryStart(agent, { all: true }); // everything pi would load for this agent
+		out(json, { extensions: rows, ...d }, () =>
+			[...rows.map((r) => `${r.name}  ${tilde(r.path)}`), d.ok ? "pi starts fine with all of them" : `pi does not start: ${d.failing.length ? `failing: ${d.failing.join(", ")}` : d.error}`].join("\n"),
+		);
+		return d.ok ? 0 : 1;
 	}
-	return spawnSync(p.command, [...p.args, ...words], { stdio: "inherit", cwd: p.cwd, env: p.env }).status ?? 1;
+	const all = await extensions.list(agent);
+	// A shipped extension wins a name it shares with one of the person's own (which `pi config` still reaches).
+	const one = () => {
+		const x = all.find((y) => y.name === words[0]);
+		if (!x) throw new UsageError(`${name} has no extension "${words[0] ?? ""}"${hint(`: ${COMMAND} ext ${name} lists them`)}`);
+		return x;
+	};
+	const applies = `${name} takes it at its next start${hint(` (${COMMAND} restart ${name})`)}`;
+	// Through a pipe (the home screen), pi's own lines are kept, and said only when it failed.
+	const done = (r: { ok: boolean; said: string }, what: string) => {
+		if (!r.ok) throw new Error(r.said.split("\n").pop() || `pi could not do it`);
+		console.log(`${what}; ${applies}`);
+		return 0;
+	};
+	const quiet = !process.stdout.isTTY;
+	const notShipped = (x: ReturnType<typeof one>) => {
+		if (x.kind === "shipped") throw new UsageError(`${x.name} ships with ${PRODUCT}: turn it off instead${hint(` (${COMMAND} ext off ${name} ${x.name})`)}`);
+		return x;
+	};
+	// A phone shows at most 3,500 characters: what is longer is cut at a line.
+	const short = (text: string) => (remoting && text.length > 3500 ? `${text.slice(0, text.lastIndexOf("\n", 3490))}\n…` : text);
+	switch (verb) {
+		case "list": {
+			// One line each: on or off, its name, what it gives (or what it is), and "every agent" when it is set for all.
+			const text = all.map((x) => `${x.on ? "on " : "off"}  ${x.name}${x.version ? ` ${x.version}` : ""}  ${x.description || x.kind}${x.every ? ", every agent" : ""}`).join("\n") || `none yet${hint(`: ${COMMAND} ext add ${name} npm:<package>, or ${COMMAND} ext search <words>`)}`;
+			out(json, all.map(({ resources, ...x }) => x), () => short(text));
+			return 0;
+		}
+		case "on":
+		case "off": {
+			const x = one();
+			let ok = true;
+			if (x.kind !== "shipped") {
+				await extensions.setOn(agent, x, verb === "on");
+				console.log(`${x.name} is ${verb} for ${x.every ? "every agent" : name}${remoting ? "" : `; ${applies}`}`);
+			} else {
+				const r =
+					verb === "on"
+						? await extensions.turnOn(agent, x.name, !!process.stdin.isTTY && !remoting)
+						: { ok: true, ...(await extensions.turnOff(agent, x.name, process.env[`${ENV}_CHANNEL`])) };
+				console.log(short(r.said.join("\n")));
+				ok = r.ok;
+				// What changed is applied even when a later part failed (r.ok false): it is on, so it must work.
+				// A channel starts or stops at once when the agent runs; what pi loads needs a restart.
+				if (r.channel && !fs.existsSync(agent.paths.stopped) && control.find(agent)) control.up(name);
+				if (!r.pi) return ok ? 0 : 1;
+				if (!remoting) console.log(applies);
+			}
+			// From a channel, the agent restarts now (a person on the phone has no second command to type); at the machine,
+			// when the person chooses.
+			if (!remoting) return ok ? 0 : 1;
+			const code = await restartFor(name, verb === "on" ? "restarted to load it" : "restarted without it", opt, () => control.restartAgent(name, `${x.name} turned ${verb} from a channel`, () => {}));
+			return ok ? code : 1;
+		}
+		case "add":
+			return done(await extensions.add(agent, need(words[0], "what to add: npm:<package>, git:<repo> or a folder"), !!opt.all, quiet), `added ${words[0]} for ${opt.all ? "every agent" : name}`);
+		case "rm": {
+			const x = notShipped(one());
+			if (x.kind !== "package") throw new UsageError(`${x.name} is not a package but a${x.kind === "skill" ? " skill" : "n extension"} of ${tilde(x.path)}: delete it there, or turn it off`);
+			return done(await extensions.remove(agent, x, quiet), `removed ${x.name}`);
+		}
+		case "update":
+			return done(await extensions.update(agent, words[0] ? notShipped(one()) : undefined, quiet), `updated ${words[0] ?? "every package"}`);
+	}
+	throw new UsageError(`usage: ${COMMAND} ext [agent], ${COMMAND} ext on|off|rm|update [agent] <name>, ${COMMAND} ext add [agent] <source> [--all], ${COMMAND} ext search <words>`);
 }
 
 const REMOTE = `${COMMAND} remote <agent> -- <command>:
@@ -557,7 +637,7 @@ const REMOTE = `${COMMAND} remote <agent> -- <command>:
   restart                 restart it (its channels keep running)
   login <provider>        store an API key for a provider (the key on standard input)
   secret set <name>       store a secret for its channels (the value on standard input)
-  kit <words...>          the kit's own commands
+  ext [on|off <name>]     its extensions, on or off; turn one on or off
   help                    this list`;
 
 /**
@@ -601,8 +681,9 @@ async function remote(name: string, words: string[], opt: Record<string, string 
 			case "secret":
 				if (args[0] !== "set") break;
 				return await storeSecret(name, args[1]);
-			case "kit":
-				return kit(name, args);
+			case "ext":
+				if (!args.length || ((args[0] === "on" || args[0] === "off") && args.length === 2)) return await ext(args[0] ?? "list", name, args.slice(1), opt);
+				break;
 			case "help":
 				console.log(REMOTE);
 				return 0;
@@ -948,10 +1029,6 @@ async function main(argv: string[]): Promise<number> {
 			const [name, words] = agentAnd(pos.slice(2));
 			return storeSecret(name, need(words[0], "secret name"));
 		}
-		case "kit": {
-			const [name, words] = agentAnd(rest ?? []);
-			return kit(name, words);
-		}
 		case "remote":
 			if (!a || pos.length > 2 || !rest) throw new UsageError(`usage: ${COMMAND} remote <agent> -- <command> [words...]. ${COMMAND} remote <agent> -- help lists the commands`);
 			return remote(a, rest, opt);
@@ -961,6 +1038,11 @@ async function main(argv: string[]): Promise<number> {
 				const agent = agents.loadRecord(name);
 				const ch = need(words[0], "channel name");
 				if (!agents.CHANNEL_RE.test(ch)) throw new UsageError(`"${ch}" is not a valid channel name: 1 to 9 characters, a-z, 0-9 and "-", starting with a letter`);
+				// A channel that ships in the kit is turned on and off as an extension: one door, which checks it first. A
+				// command of one's own under that name is the person's: added and removed here.
+				const own = a === "add" ? !!rest?.length : !!agents.readSettings(agent.folder).channels?.[ch]?.command;
+				if (agents.kit().some((x) => x.name === ch && x.channel) && !own)
+					throw new UsageError(`${ch} ships with ${PRODUCT} as an extension: ${COMMAND} ext ${a === "add" ? "on" : "off"} ${agent.name} ${ch}`);
 				if (a === "add") {
 					if (!rest?.length && !agents.shipped(ch))
 						throw new UsageError(`"${ch}" does not ship with ${PRODUCT}: give its command after --, for example: ${COMMAND} channel add ${agent.name} ${ch} -- python3 /path/to/${ch}.py`);
@@ -988,68 +1070,15 @@ async function main(argv: string[]): Promise<number> {
 			return spawnSync(p.command, [...p.args, ...words.slice(1), ...(rest ?? [])], { stdio: "inherit", cwd: p.cwd, env: p.env }).status ?? 1;
 		}
 		case "ext": {
-			// What pi loads for an agent: the extensions in its folder (.pi/extensions/), the packages and skills of its
-			// settings and of every agent's. Turned on or off as `pi config` does; packages added, removed and updated by
-			// pi's own commands (extensions.ts). The home screen runs these.
-			const ext = await import("./extensions.ts");
 			const verbs = ["list", "on", "off", "add", "rm", "update", "search", "check"];
 			const verb = a && verbs.includes(a) ? a : "list";
 			if (verb === "search") {
-				const found = await ext.search(need(pos.slice(2).join(" "), "words to search for"));
+				const found = await (await import("./extensions.ts")).search(need(pos.slice(2).join(" "), "words to search for"));
 				out(json, found, () => found.map((f) => `npm:${f.name}  ${f.version}  ${f.description}`).join("\n") || "nothing found");
 				return 0;
 			}
 			const [name, words] = agentAnd(pos.slice(verb === a ? 2 : 1));
-			const agent = agents.load(name);
-			if (verb === "check") {
-				if (words[0]) {
-					const r = { name: words[0], ...checkExtension(agent, words[0]) };
-					out(json, [r], () => (r.ok ? `${r.name}: loads` : `${r.name}: FAILS: ${"error" in r ? r.error : ""}`));
-					return r.ok ? 0 : 1;
-				}
-				const rows = foundExtensions(agent).map((x) => ({ name: x, path: extensionPath(agent, x) }));
-				const d = dryStart(agent, { all: true }); // everything pi would load for this agent
-				out(json, { extensions: rows, ...d }, () =>
-					[...rows.map((r) => `${r.name}  ${tilde(r.path)}`), d.ok ? "pi starts fine with all of them" : `pi does not start: ${d.failing.length ? `failing: ${d.failing.join(", ")}` : d.error}`].join("\n"),
-				);
-				return d.ok ? 0 : 1;
-			}
-			const all = await ext.list(agent);
-			const one = () => {
-				const x = all.find((y) => y.name === words[0]);
-				if (!x) throw new UsageError(`${name} has no extension "${words[0] ?? ""}": ${COMMAND} ext ${name} lists them`);
-				return x;
-			};
-			const applies = `${name} takes it at its next start (${COMMAND} restart ${name})`;
-			// Through a pipe (the home screen), pi's own lines are kept, and said only when it failed.
-			const done = (r: { ok: boolean; said: string }, what: string) => {
-				if (!r.ok) throw new Error(r.said.split("\n").pop() || `pi could not do it`);
-				console.log(`${what}; ${applies}`);
-				return 0;
-			};
-			const quiet = !process.stdout.isTTY;
-			switch (verb) {
-				case "list":
-					out(json, all.map(({ resources, ...x }) => x), () => all.map((x) => `${x.on ? "on " : "off"}  ${x.name}${x.version ? ` ${x.version}` : ""}  ${x.kind}${x.every ? ", every agent" : ""}`).join("\n") || `none yet: ${COMMAND} ext add ${name} npm:<package>, or ${COMMAND} ext search <words>`);
-					return 0;
-				case "on":
-				case "off": {
-					const x = one();
-					await ext.setOn(agent, x, verb === "on");
-					console.log(`${x.name} is ${verb} for ${x.every ? "every agent" : name}; ${applies}`);
-					return 0;
-				}
-				case "add":
-					return done(await ext.add(agent, need(words[0], "what to add: npm:<package>, git:<repo> or a folder"), !!opt.all, quiet), `added ${words[0]} for ${opt.all ? "every agent" : name}`);
-				case "rm": {
-					const x = one();
-					if (x.kind !== "package") throw new UsageError(`${x.name} is not a package but a${x.kind === "skill" ? " skill" : "n extension"} of ${tilde(x.path)}: delete it there, or turn it off`);
-					return done(await ext.remove(agent, x, quiet), `removed ${x.name}`);
-				}
-				case "update":
-					return done(await ext.update(agent, words[0] ? one() : undefined, quiet), `updated ${words[0] ?? "every package"}`);
-			}
-			throw new UsageError(`usage: ${COMMAND} ext [agent], ${COMMAND} ext on|off|rm|update [agent] <name>, ${COMMAND} ext add [agent] <source> [--all], ${COMMAND} ext search <words>`);
+			return ext(verb, name, words, opt);
 		}
 		case "_run": {
 			const agent = agents.load(need(a, "agent name"));

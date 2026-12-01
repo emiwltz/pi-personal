@@ -45,7 +45,7 @@ The words: plain, short, in English, for someone who has never used a terminal a
 
 ```sh
 npm ci
-npm test                                  # every test/*.test.ts, one file at a time (about 25 minutes)
+npm test                                  # every test/*.test.ts and kit/*/test/*.test.ts, one file at a time (about 25 minutes)
 node --test test/messages.test.ts         # one file
 node --test test/fresh-install.manual.ts  # before a release: a fresh machine, simulated
 ```
@@ -72,16 +72,19 @@ The fake model answers `echo: <text>` (the text without the header the bridge wr
 | `questions.test.ts` | an extension's question for the owner (`pi-personal.ask`): answered from the port (an option's text or number), in the terminal, by the time limit, an interrupt or the end of its run; a wrong option, a closed question; `pp answer` and `pp send --wait`; an asker outside Pi-Personal; another extension's dialog, told to the messages it holds up; `pp chat` showing a question about its messages |
 | `sender.test.ts` | who wrote: the header the agent reads (the owner, a guest, a program, when), names that try to pass for it; what an in-agent extension is given and told (`pi-personal.who`); Herdr Core's notes |
 | `crash-and-terminal.test.ts`, `keeper.test.ts`, `lifecycle.test.ts` | crashes, the keeper's rules, safe mode, stop and start |
-| `safe-mode.test.ts` | safe mode keeps what works: a healthy extension stays on (and is told who a run is for) beside a broken one, one turned off in pi's settings stays off, a set that fails for real falls back to the bridge alone without `failed`, what fails named again on the bridge alone, an extension removed meanwhile, leaving safe mode by itself, the tools turned off coming back |
+| `safe-mode.test.ts` | safe mode keeps what works: a healthy extension stays on (and is told who a run is for) beside a broken one, one turned off in pi's settings stays off, a set that fails for real falls back to the bridge alone without `failed`, what fails named again on the bridge alone, an extension removed meanwhile, leaving safe mode by itself, the tools turned off coming back (at once for the extensions safe mode keeps) |
 | `durability.test.ts`, `edge-cases.test.ts`, `regressions.test.ts` | full disks, bursts, races, and every defect found so far |
 | `settings.test.ts`, `cli.test.ts`, `install.test.ts` | settings, the command line, install and uninstall |
-| `extensions.test.ts` | `pp ext`: what pi loads for an agent, an extension turned off (pi loads it no more) and on again, a local package added, listed, turned off and removed with pi's own commands |
+| `extensions.test.ts` | `pp ext`: what pi loads for an agent, an extension turned off (pi loads it no more) and on again, a local package added, listed, turned off and removed with pi's own commands; the tools of an extension and of a package turned off then on again, or removed then added again (by hand for an extension of the folder), back in the same conversation, even after a crash as a run starts, a tool that registers late, and one the owner turned off staying off |
+| `kit.test.ts` | the extensions that ship in `kit/` (`test/kit/example`, and two written by the test): listed off, a failing check that changes nothing, what one needs turned on first, a pi part and a channel plugged and unplugged, from the machine and from a channel (the agent restarted), the person's files kept, a kit removed after use |
 | `screen.test.ts`, `home.test.ts` | the drawing (as text: colours, contrast, the mark, the opening); `pp`'s screen and its menu, opening the agent and coming back, its status page |
 | `setup.test.ts`, `upkeep.test.ts` | `pp setup` answered on standard input, and its menu at a terminal; doctor, the help, coming back after a restart of the machine |
 | `session.test.ts` | the agent's own session: pinned by its id, never taken by another pi; an agent made by 0.4 keeps its conversation; `pp new` (during a run, with pi down, while stopped), `pp model` during a run or with a stop meanwhile, `pp thinking` |
-| `remote.test.ts` | piloting from a channel (`pp remote`): every command, what is refused, words after `--` taken as they are, a key stored without a terminal and used at once, a key or a secret found in no other file, the kit's door |
+| `remote.test.ts` | piloting from a channel (`pp remote`): every command, what is refused, words after `--` taken as they are, a key stored without a terminal and used at once, a key or a secret found in no other file, `ext` on the list |
 | `agent-self.test.ts` | the agent's first instructions, its manual (`pp --skill`), a restart and a change of model it runs on itself |
 | `telegram.test.ts` | the Telegram channel, its owner's commands included (the menu, the buttons and their taps, and what a guest, a forward or an owner off the guest list gets), and the agent's questions shown to the owner |
+| `telegram-groups.test.ts` | the Telegram channel in groups: the owner asked about each group and each newcomer (two buttons, once), what addresses the bot and what does not, quoting, forum topics, albums held until whole, two bots in one group, commands and keys in a group, `deny`, the bot removed, the 20-a-minute rate, a restart in the middle |
+| `kit/discord/test/discord.test.ts` | the Discord channel against a fake Discord (Gateway and REST, beside it): its check and the token, the owner by a pairing code (wrong, late, a new one), private messages, strangers and server channels asked about, files both ways, the owner's commands, keys refused, questions with buttons, and nothing lost or repeated across drops, resumes, invalid sessions and restarts; turned on from Telegram with `/ext on discord` |
 | `contracts.test.ts` | the behaviours of pi and Herdr Core the core relies on; run it first after updating either |
 | `fresh-install.manual.ts` | not in `npm test`: an empty home, the real installer in a real terminal, `pp setup` answered key by key; it downloads Node.js and Herdr Core |
 

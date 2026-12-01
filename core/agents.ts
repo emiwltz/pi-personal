@@ -7,8 +7,49 @@ import { type AgentPaths, agentPaths, home, NAME_MAX, NAME_RE, piDir, privateDir
 import { ensurePort } from "./port.ts";
 
 export const CHANNEL_RE = /^[a-z][a-z0-9-]{0,8}$/;
-/** A channel that ships with Pi-Personal: a folder channels/<name>/ holding <name>.ts. The core knows no channel by name. */
-export const shipped = (name: string) => fs.existsSync(path.join(ROOT, "channels", name, `${name}.ts`));
+
+/** An extension that ships with Pi-Personal: a folder kit/<name>/ whose package.json is its identity card
+ * (kit/README.md). What it brings to pi is a pi package; its program, kit/<name>/<name>.ts, runs as a channel when
+ * `channel` is set. The core knows none of them by name. */
+export interface Shipped {
+	name: string;
+	dir: string;
+	description: string;
+	needs: string[];
+	channel: boolean;
+	suggested: boolean;
+	pi: boolean; // it brings something to pi (a "pi" key: extensions, skills)
+	program?: string; // kit/<name>/<name>.ts, when it has one
+}
+/** The kit as installed: read each time, so that a kit removed or changed is seen at once. A folder named like one of
+ * channels/ is left out (the core's channels win), and so is one without a valid package.json. */
+export function kit(): Shipped[] {
+	const dir = path.join(ROOT, "kit");
+	let names: string[] = [];
+	try {
+		names = fs.readdirSync(dir).filter((n) => CHANNEL_RE.test(n) && !fs.existsSync(path.join(ROOT, "channels", n))).sort();
+	} catch {}
+	return names.flatMap((name) => {
+		let p: Record<string, any>;
+		try {
+			p = JSON.parse(fs.readFileSync(path.join(dir, name, "package.json"), "utf8"));
+		} catch {
+			return [];
+		}
+		const own = p["pi-personal"] ?? {};
+		if (!p.pi && own.channel !== true) return []; // nothing to turn on: neither for pi nor a channel
+		const program = path.join(dir, name, `${name}.ts`);
+		return [{ name, dir: path.join(dir, name), description: String(p.description ?? ""), needs: Array.isArray(own.needs) ? own.needs.map(String) : [], channel: own.channel === true, suggested: own.suggested === true, pi: !!p.pi, program: fs.existsSync(program) ? program : undefined }];
+	});
+}
+/** The program of a channel that ships with Pi-Personal: channels/<name>/<name>.ts, or a kit extension's that is a
+ * channel. The core knows no channel by name. */
+function shippedProgram(name: string): string | undefined {
+	const own = path.join(ROOT, "channels", name, `${name}.ts`);
+	if (fs.existsSync(own)) return own;
+	return kit().find((x) => x.name === name && x.channel)?.program;
+}
+export const shipped = (name: string) => !!shippedProgram(name);
 
 export interface ChannelSettings {
 	enabled?: boolean;
@@ -240,7 +281,7 @@ export function turnOn(folder: string, channel: string, command?: string[]): voi
 /** The same agent with a channel turned on, without writing anything: to run that channel's own setup or commands first. */
 export const withChannel = <T extends Pick<Agent, "settings">>(agent: T, channel: string): T => ({
 	...agent,
-	settings: { ...agent.settings, channels: { ...(agent.settings.channels ?? {}), [channel]: { enabled: true } } },
+	settings: { ...agent.settings, channels: { ...(agent.settings.channels ?? {}), [channel]: { ...agent.settings.channels?.[channel], enabled: true } } },
 });
 
 /** Channels this agent runs, with the command that runs each. */
@@ -250,7 +291,7 @@ export function channels(agent: Pick<Agent, "settings">): { name: string; comman
 		.map(([name, ch]) => ({
 			name,
 			settings: ch,
-			command: ch.command ?? [process.execPath, path.join(ROOT, "channels", name, `${name}.ts`)],
+			command: ch.command ?? [process.execPath, shippedProgram(name) ?? path.join(ROOT, "channels", name, `${name}.ts`)],
 		}));
 }
 

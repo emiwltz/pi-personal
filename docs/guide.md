@@ -68,20 +68,20 @@ To change the model: `pp model <provider/id>` (it restarts the agent, and its wo
 
 ## Channels
 
-A channel is a small program, next to the agent, that connects it to a messaging service. Pi-Personal ships **Telegram** (set up by `pp setup`, or by hand: [channels/telegram/README.md](../channels/telegram/README.md)). Any other service is a program you write, or someone else wrote, in any language: [write-a-channel.md](write-a-channel.md).
+A channel is a small program, next to the agent, that connects it to a messaging service. Pi-Personal ships **Telegram** (set up by `pp setup`, or by hand: [channels/telegram/README.md](../channels/telegram/README.md)), and **Discord** as an extension, off until you turn it on (`/ext on discord` from Telegram, or `pp ext on discord`: [kit/discord/README.md](../kit/discord/README.md)). Any other service is a program you write, or someone else wrote, in any language: [write-a-channel.md](write-a-channel.md).
 
 | | |
 |---|---|
 | `pp channel add\|remove [agent] <channel>` | turn a channel on or off (`remove` also deletes its settings; `"enabled": false` keeps them) |
-| `pp channel [agent] telegram who` | who wrote to the bot without being allowed |
-| `pp channel [agent] telegram allow <id>` | let them talk to your agent |
+| `pp channel [agent] telegram who` | who wrote to the bot without being allowed, and the groups it was added to |
+| `pp channel [agent] telegram allow <id>` | let them (or a group: its id is negative) talk to your agent; `deny <id>` takes it back |
 | `pp channel [agent] telegram owner [<id>]` | who the owner is there (set by the setup: the person who said "that is me"); with an id on the guest list, make them the owner |
 
-**From your phone.** The owner pilots the agent from Telegram, in their private chat with the bot: `/stop` (stop what it is doing), `/new`, `/model`, `/thinking`, `/status`, `/restart`, `/login <provider> <key>` and `/secret <name> <value>` (the message is deleted at once; the value reaches neither the agent nor its conversation, but it did go through Telegram), `/kit`, `/help`. Nobody else can: the same words from a guest are refused. Another channel does the same through `pp remote <agent> -- <command>` ([write-a-channel.md](write-a-channel.md)).
+**From your phone.** The owner pilots the agent from Telegram, in their private chat with the bot: `/stop` (stop what it is doing), `/new`, `/model`, `/thinking`, `/status`, `/restart`, `/login <provider> <key>` and `/secret <name> <value>` (the message is deleted at once; the value reaches neither the agent nor its conversation, but it did go through Telegram), `/ext` (the extensions, on or off), `/help`. Nobody else can: the same words from a guest, or in a group, are refused. Someone new who writes to the bot, and a group it is added to, are asked about in that private chat, with two buttons; in a group it answers when it is mentioned or replied to ([Telegram](../channels/telegram/README.md#in-a-group)). Another channel does the same through `pp remote <agent> -- <command>` ([write-a-channel.md](write-a-channel.md)).
 
 ## Extensions
 
-Your agent is pi: it loads pi's extensions from its folder's `.pi/extensions/`, and pi packages, skills, prompt templates and MCP servers the way pi does ([concepts.md](concepts.md#extensions)). `pp ext` lists them, on or off; `pp ext off <agent> <name>` and `on` turn one off or on as `pi config` does; `pp ext add <agent> npm:<package>` adds a pi package (`--all`: for every agent), `pp ext rm` and `pp ext update` remove and update one, `pp ext search <words>` looks in pi's package gallery; `pp ext check` says whether pi loads them, without starting the agent. The same from `pp`, in Extensions. `pp pi <args>` runs Pi-Personal's own pi with the settings all agents share. An extension that breaks pi's loading puts the agent in safe mode (that extension off, the others on; pi's packages and built-in extensions off too) instead of stopping it; `pp` and `pp status` say which and why.
+Your agent is pi: it loads pi's extensions from its folder's `.pi/extensions/`, and pi packages, skills, prompt templates and MCP servers the way pi does ([concepts.md](concepts.md#extensions)). `pp ext` lists them, on or off, after the extensions that ship with Pi-Personal ([kit/README.md](../kit/README.md): `pp ext on <agent> <name>` checks one, then turns it on with what it needs); `pp ext off <agent> <name>` and `on` turn one of pi's off or on as `pi config` does; `pp ext add <agent> npm:<package>` adds a pi package (`--all`: for every agent), `pp ext rm` and `pp ext update` remove and update one, `pp ext search <words>` looks in pi's package gallery; `pp ext check` says whether pi loads them, without starting the agent. The same from `pp`, in Extensions. `pp pi <args>` runs Pi-Personal's own pi with the settings all agents share. An extension that breaks pi's loading puts the agent in safe mode (that extension off, the others on; pi's packages and built-in extensions off too) instead of stopping it; `pp` and `pp status` say which and why.
 
 ## Start, stop, and start at login
 
