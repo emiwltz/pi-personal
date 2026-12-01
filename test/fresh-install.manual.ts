@@ -172,6 +172,13 @@ test("on a fresh machine: one command installs everything, and the guide ends wi
 	await t.see(/◆ {2}Stay alive {2}5\/5/);
 	await t.see(/Bring main back by itself if it stops\?.*\[Y\/n\]/);
 	t.type("n\r"); // the real login service manager is not touched by a test
+	// The extensions that ship: the suggested ones are offered together, and Enter turns them on.
+	await t.see(/◆ {2}What it can do/);
+	await t.see(/Turn on helpers, memory\?/);
+	t.type("\r");
+	await t.see(/helpers is on: /, 120_000);
+	await t.see(/memory is on: /, 120_000);
+	await t.see(/◇ {2}on: helpers, memory/, 180_000);
 	await t.see(/main is ready, and waits for your answer/);
 	await t.see(/Open it: +\S*pp /); // the full path: this terminal does not find pp yet
 	await t.see(/In this terminal, pp is not found yet/);

@@ -532,7 +532,7 @@ const HELP = [
 	"/secret `name` `value` — a secret for its tools",
 	"",
 	"**Extensions** (what it can do)",
-	"/ext — the list; `/ext on name`, `/ext off name`",
+	"/ext — the list; `/ext on name`, `/ext off name`; `/ext name` says how one is, and takes its own commands",
 	"",
 	"A question from the agent comes with buttons to answer it. Anything else goes to the agent.",
 ].join("\n");
@@ -622,7 +622,7 @@ async function obey(u: any, m: any, c: { word: string; rest: string; parts: stri
 		return void (await sendOne(chat, text, m.message_id, true, options.length ? options : undefined));
 	}
 	// The list keeps its lines as they are, under a title that says how to change one.
-	if (c.word === "ext" && !c.rest && !said.startsWith("⚠️")) return say(`${ICON.ext} Extensions (/ext on name, /ext off name)\n${said}`);
+	if (c.word === "ext" && !c.rest && !said.startsWith("⚠️")) return say(`${ICON.ext} Extensions (/ext on name, /ext off name; /ext name: how one is)\n${said}`);
 	return say(shown(c.word, said));
 }
 

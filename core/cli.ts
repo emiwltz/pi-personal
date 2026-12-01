@@ -12,7 +12,7 @@ import * as herdr from "./herdr.ts";
 import { COMMAND, ENV, PRODUCT, SLUG } from "./name.ts";
 import { ago, defaultFolderParent, home, piDir, privateDir, repository, ROOT, tilde, version } from "./paths.ts";
 import * as port from "./port.ts";
-import { channelProgram, checkExtension, checkModel, dryStart, extensionPath, foundExtensions, lockFile, lockHolder, piCli, piPackage, runForever } from "./runner.ts";
+import { channelProgram, checkExtension, checkModel, dryStart, extensionPath, extProgram, foundExtensions, lockFile, lockHolder, piCli, piPackage, programCheck, runForever } from "./runner.ts";
 
 const VERSION = version();
 
@@ -59,6 +59,7 @@ Manage
                                   add a pi package: npm:<name>, git:<repo>, a folder (--all: for every agent)
   ext rm|update [agent] <name>    remove or update a package (update alone: all of them)
   ext search <words...>           pi packages you could add, from pi's package gallery
+  ext [agent] <name> [words...]   how one is; with words, one of its own commands
   login [provider]                alone: pi's screen (/login, /model); with a provider: its sign-in (--api-key)
   models [search]                 the models you can use
   channel add|remove [agent] <channel>
@@ -541,15 +542,18 @@ async function storeSecret(name: string, key: string | undefined): Promise<numbe
  * ext: what pi loads for an agent (the extensions in its folder, the packages and skills of its settings and of every
  * agent's), and the extensions that ship with Pi-Personal (kit/), on or off. pi's own are turned on or off as `pi
  * config` does, and added, removed and updated by pi's own commands; a shipped one is checked, then plugged with what
- * it needs (extensions.ts). Run by `pp ext`, by a channel (`remote`: list, on, off) and by the home screen.
+ * it needs (extensions.ts); `about` shows how one is, or runs its program's own words (kit/README.md). Run by `pp ext`,
+ * by a channel (`remote`: list, on, off, about) and by the home screen.
  */
 async function ext(verb: string, name: string, words: string[], opt: Record<string, string | true>): Promise<number> {
 	const json = !!opt.json;
 	const extensions = await import("./extensions.ts");
 	const agent = agents.load(name);
 	if (verb === "check") {
+		const k = words[0] ? agents.kit().find((y) => y.name === words[0]) : undefined;
+		if (k && !k.pi) return out(json, [{ name: k.name, ok: true }], () => `${k.name}: nothing for pi to load`), 0;
 		if (words[0]) {
-			const r = { name: words[0], ...checkExtension(agent, words[0]) };
+			const r = { name: words[0], ...checkExtension(agent, k ? k.dir : words[0]) };
 			out(json, [r], () => (r.ok ? `${r.name}: loads` : `${r.name}: FAILS: ${"error" in r ? r.error : ""}`));
 			return r.ok ? 0 : 1;
 		}
@@ -561,9 +565,10 @@ async function ext(verb: string, name: string, words: string[], opt: Record<stri
 		return d.ok ? 0 : 1;
 	}
 	const all = await extensions.list(agent);
-	// A shipped extension wins a name it shares with one of the person's own (which `pi config` still reaches).
+	// A shipped extension wins a name it shares with one of the person's own, which is then named by its path (the
+	// Extensions screen does so: the row pressed is the row acted on).
 	const one = () => {
-		const x = all.find((y) => y.name === words[0]);
+		const x = all.find((y) => y.name === words[0]) ?? all.find((y) => y.kind !== "shipped" && y.path === path.resolve(agent.folder, words[0] ?? ""));
 		if (!x) throw new UsageError(`${name} has no extension "${words[0] ?? ""}"${hint(`: ${COMMAND} ext ${name} lists them`)}`);
 		return x;
 	};
@@ -579,9 +584,57 @@ async function ext(verb: string, name: string, words: string[], opt: Record<stri
 		if (x.kind === "shipped") throw new UsageError(`${x.name} ships with ${PRODUCT}: turn it off instead${hint(` (${COMMAND} ext off ${name} ${x.name})`)}`);
 		return x;
 	};
-	// A phone shows at most 3,500 characters: what is longer is cut at a line.
-	const short = (text: string) => (remoting && text.length > 3500 ? `${text.slice(0, text.lastIndexOf("\n", 3490))}\n…` : text);
+	// A phone shows at most 3,500 characters: what is longer is cut at a line (inside one very long line, 10 before).
+	const short = (text: string, max = 3500) => {
+		if (!remoting || text.length <= max) return text;
+		const i = text.lastIndexOf("\n", max - 10);
+		return `${text.slice(0, i > 1000 ? i : max - 10)}\n…`;
+	};
 	switch (verb) {
+		case "about": {
+			// One extension: alone, how it is now (its line, then its check's lines, read-only); with words, its program's
+			// own command, run as its check is. Off, nothing of it runs: its check could act for a part that is not there
+			// (a pairing code for a channel that is stopped). Never its channel, which is its program with no word.
+			const x = one();
+			const k = x.kind === "shipped" ? agents.kit().find((y) => y.name === x.name) : undefined;
+			const p = k && extProgram(agent, k);
+			// A blank word is no command: passed on first, it would start a channel's program as the channel itself.
+			const own = words.slice(1).filter((w) => w.trim());
+			const on = remoting ? `/ext on ${x.name}` : `${COMMAND} ext on ${name} ${x.name}`;
+			if (own.length && !p) throw new UsageError(`${x.name} has no commands of its own: only on and off`);
+			if (own.length && !x.on) throw new UsageError(`${x.name} is off: turn it on first with ${on}`);
+			const head = `${x.name} is ${x.on ? "on" : "off"}: ${x.description || x.kind}`;
+			if (!x.on) return console.log(`${head}\n  turn it on: ${on}`), 0;
+			if (!own.length) {
+				// In safe mode pi starts with no package: a shipped pi part is off while it reads "on".
+				const s = statusOf(name);
+				const safe = k?.pi && "safeMode" in s && s.safeMode ? [`  off for now: ${name} runs in safe mode; ${remoting ? "/status" : `${COMMAND} status ${name}`} says why`] : [];
+				const r = p && programCheck(p);
+				const lines = r ? r.lines.map((l) => `  ${l.text}`) : [];
+				// Its own error sends the person to the machine: a phone gets a phone action instead.
+				const failed = remoting ? `its check failed: send it again; if it keeps failing, /ext off ${x.name}` : r?.error;
+				if (r?.error && !r.lines.some((l) => l.level === "FAIL")) lines.push(`  ${failed}`);
+				console.log(short([head, ...safe, ...lines].join("\n")));
+				return r && !r.ok ? 1 : 0;
+			}
+			if (remoting && own[0] === "setup") throw new UsageError(`setup is for a terminal: /ext ${x.name} says what it still needs`);
+			if (!remoting) return spawnSync(p.command, [...p.args, ...own], { cwd: p.cwd, env: p.env, stdio: "inherit" }).status ?? 1;
+			// From a phone: no input (nobody can answer), its standard output only (a crash may name a path of the private
+			// area), and its check's 20 s: the channel waits for this command, and every message with it. The request id is
+			// set whichever channel sent it: the program's sign that a word comes from a phone (kit/README.md).
+			const env = { ...p.env, [`${ENV}_REMOTE_ID`]: p.env[`${ENV}_REMOTE_ID`] || "remote" };
+			const r = spawnSync(p.command, [...p.args, ...own], { cwd: p.cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 20_000, killSignal: "SIGKILL" });
+			const said = (r.stdout ?? "").trim();
+			const late = (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+			const fixed = late
+				? `${x.name} did not answer within 20 s and was stopped: if it keeps happening, /ext off ${x.name}`
+				: r.status !== 0 && !said
+					? `${x.name} failed (exit code ${r.status ?? r.signal}): send it again; if it keeps failing, /ext off ${x.name}`
+					: "";
+			const text = [said && short(said, 3500 - (fixed ? fixed.length + 1 : 0)), fixed].filter(Boolean).join("\n"); // the fixed line is never cut
+			if (text) console.log(text);
+			return late ? 1 : (r.status ?? 1);
+		}
 		case "list": {
 			// One line each: on or off, its name, what it gives (or what it is), and "every agent" when it is set for all.
 			const text = all.map((x) => `${x.on ? "on " : "off"}  ${x.name}${x.version ? ` ${x.version}` : ""}  ${x.description || x.kind}${x.every ? ", every agent" : ""}`).join("\n") || `none yet${hint(`: ${COMMAND} ext add ${name} npm:<package>, or ${COMMAND} ext search <words>`)}`;
@@ -621,12 +674,16 @@ async function ext(verb: string, name: string, words: string[], opt: Record<stri
 			if (x.kind !== "package") throw new UsageError(`${x.name} is not a package but a${x.kind === "skill" ? " skill" : "n extension"} of ${tilde(x.path)}: delete it there, or turn it off`);
 			return done(await extensions.remove(agent, x, quiet), `removed ${x.name}`);
 		}
-		case "update":
-			return done(await extensions.update(agent, words[0] ? notShipped(one()) : undefined, quiet), `updated ${words[0] ?? "every package"}`);
+		case "update": {
+			const x = words[0] ? notShipped(one()) : undefined;
+			return done(await extensions.update(agent, x, quiet), `updated ${x?.name ?? "every package"}`);
+		}
 	}
 	throw new UsageError(`usage: ${COMMAND} ext [agent], ${COMMAND} ext on|off|rm|update [agent] <name>, ${COMMAND} ext add [agent] <source> [--all], ${COMMAND} ext search <words>`);
 }
 
+/** `pp ext`'s own words: they win over an extension's name (kit/README.md). */
+const EXT_VERBS = ["list", "on", "off", "add", "rm", "update", "search", "check"];
 const REMOTE = `${COMMAND} remote <agent> -- <command>:
   interrupt               stop what it is doing now
   answer <id> <text...>   answer one of its questions
@@ -638,6 +695,7 @@ const REMOTE = `${COMMAND} remote <agent> -- <command>:
   login <provider>        store an API key for a provider (the key on standard input)
   secret set <name>       store a secret for its channels (the value on standard input)
   ext [on|off <name>]     its extensions, on or off; turn one on or off
+  ext <name> [words...]   how one is; with words, one of its own commands
   help                    this list`;
 
 /**
@@ -683,6 +741,7 @@ async function remote(name: string, words: string[], opt: Record<string, string 
 				return await storeSecret(name, args[1]);
 			case "ext":
 				if (!args.length || ((args[0] === "on" || args[0] === "off") && args.length === 2)) return await ext(args[0] ?? "list", name, args.slice(1), opt);
+				if (!EXT_VERBS.includes(args[0])) return await ext("about", name, args, opt);
 				break;
 			case "help":
 				console.log(REMOTE);
@@ -1070,15 +1129,15 @@ async function main(argv: string[]): Promise<number> {
 			return spawnSync(p.command, [...p.args, ...words.slice(1), ...(rest ?? [])], { stdio: "inherit", cwd: p.cwd, env: p.env }).status ?? 1;
 		}
 		case "ext": {
-			const verbs = ["list", "on", "off", "add", "rm", "update", "search", "check"];
-			const verb = a && verbs.includes(a) ? a : "list";
+			const verb = a && EXT_VERBS.includes(a) ? a : "list";
 			if (verb === "search") {
 				const found = await (await import("./extensions.ts")).search(need(pos.slice(2).join(" "), "words to search for"));
 				out(json, found, () => found.map((f) => `npm:${f.name}  ${f.version}  ${f.description}`).join("\n") || "nothing found");
 				return 0;
 			}
 			const [name, words] = agentAnd(pos.slice(verb === a ? 2 : 1));
-			return ext(verb, name, words, opt);
+			// pp ext [agent] <name> [words...] [-- words that start with a dash]
+			return verb === a || !words.length ? ext(verb, name, words, opt) : ext("about", name, [...words, ...(rest ?? [])], opt);
 		}
 		case "_run": {
 			const agent = agents.load(need(a, "agent name"));

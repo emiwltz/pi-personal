@@ -22,6 +22,7 @@ if (command === "check") {
 	fs.mkdirSync(secrets, { recursive: true, mode: 0o700 });
 	fs.writeFileSync(file, `${word}\n`, { mode: 0o600 });
 } else {
-	console.error("usage: example.ts check|setup");
+	// A word it does not know is answered on standard output, in words for a phone: standard error never reaches one.
+	console.log(`The example has no command "${command ?? ""}": /ext example says how it is`);
 	process.exit(2);
 }

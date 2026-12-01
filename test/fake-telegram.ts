@@ -1,5 +1,5 @@
 // A fake Telegram Bot API server: getMe, getUpdates (long polling with offsets), sendMessage, sendChatAction,
-// getFile and file downloads, uploads (sendPhoto, sendDocument, sendVoice, sendAudio, sendVideo: multipart bodies,
+// getFile and file downloads (a 4-byte JPEG, or the bytes a test serves for a file_id), uploads (sendPhoto, sendDocument, sendVoice, sendAudio, sendVideo: multipart bodies,
 // parsed as Telegram does), one of which can be refused on request, and deleteMessage, recorded or refused on request;
 // a message refused on request (a chat that blocked the bot);
 // the command menu (setMyCommands, deleteMyCommands), and buttons: their taps (callback queries) and their removal.
@@ -53,6 +53,7 @@ export interface FakeTelegram {
 	tooFast: (seconds: number) => void; // the next sendMessage gets a 429 with retry_after
 	refuseFormatting: () => void; // the next formatted sendMessage gets "can't parse entities"
 	refuseSend: (when: (chat: string, text: string) => boolean) => void; // the next sendMessage that matches gets a 403, as a chat that blocked the bot does
+	serve: (fileId: string, bytes: Buffer) => void; // getFile and the download give these bytes for this file_id (other ids: a 4-byte JPEG)
 	close: () => void;
 }
 
@@ -85,6 +86,7 @@ export async function fakeTelegram(token = "123:FAKE"): Promise<FakeTelegram> {
 	const actions: FakeTelegram["actions"] = [];
 	const uploads: Upload[] = [];
 	const deleted: FakeTelegram["deleted"] = [];
+	const served = new Map<string, Buffer>();
 	let refuseDelete = false;
 	const refusing = new Set<string>();
 	let dropping = 0;
@@ -116,10 +118,10 @@ export async function fakeTelegram(token = "123:FAKE"): Promise<FakeTelegram> {
 				res.writeHead(code, { "content-type": "application/json" });
 				res.end(JSON.stringify({ ok: false, error_code: code, description, ...(parameters ? { parameters } : {}) }));
 			};
-			const file = /^\/file\/bot([^/]+)\/photos\/p1\.jpg$/.exec(req.url ?? "");
-			if (file && bots.has(file[1])) {
+			const file = /^\/file\/bot([^/]+)\/(photos\/p1\.jpg|served\/(.+))$/.exec(req.url ?? "");
+			if (file && bots.has(file[1]) && (!file[3] || served.has(file[3]))) {
 				res.writeHead(200);
-				res.end(Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+				res.end(file[3] ? served.get(file[3]) : Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
 				return;
 			}
 			const m = /^\/bot([^/]+)\/(\w+)$/.exec(req.url ?? "");
@@ -214,7 +216,7 @@ export async function fakeTelegram(token = "123:FAKE"): Promise<FakeTelegram> {
 					unbuttoned.push(Number(args.message_id));
 					return reply(true);
 				case "getFile":
-					return reply({ file_id: args.file_id, file_path: "photos/p1.jpg" });
+					return reply({ file_id: args.file_id, file_path: served.has(args.file_id) ? `served/${args.file_id}` : "photos/p1.jpg" });
 				default:
 					return fail(404, "Not Found");
 			}
@@ -272,6 +274,7 @@ export async function fakeTelegram(token = "123:FAKE"): Promise<FakeTelegram> {
 		refuseSend: (when) => {
 			blocked = when;
 		},
+		serve: (fileId, bytes) => served.set(fileId, bytes),
 		close: () => {
 			server.closeAllConnections();
 			server.close();

@@ -43,7 +43,7 @@ test("pp alone, before anything: says where to start", async () => {
 
 test("pp setup: keeps the connected provider, creates main with pi's model, starts it, and it says hello", async () => {
 	// Answers: keep pi's connection (its one model is taken) · the name "main" · Telegram later · no login service.
-	const r = await answered(["setup"], ["", "", "", "n"]);
+	const r = await answered(["setup"], ["", "", "", "n", "2"]); // the last answer: "Later" to the extensions the guide offers, when some ship
 	assert.equal(r.code, 0, r.out);
 	assert.match(r.out, /◆ {2}This machine {2}1\/5[\s\S]*Herdr Core \d+\.\d+\.\d+ found[\s\S]*◇ {2}Herdr Core \d+\.\d+\.\d+, running/);
 	assert.match(r.out, /◆ {2}A model {2}2\/5[\s\S]*│ +✔ pi is connected: fake[\s\S]*◇ {2}fake · echo-1/);

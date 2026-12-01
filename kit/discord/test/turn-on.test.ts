@@ -106,6 +106,19 @@ test("off keeps the owner and the guest list; on again gives no code; Discord ca
 	assert.notEqual(gone.code, 0);
 	assert.match(gone.stderr, /pp ext off/);
 
+	// Its own commands from a phone: who wrote, let in and out; the owner is changed at the machine only; refusals in
+	// phone words, on standard output.
+	const how = await phone(["ext", "discord"]);
+	assert.match(how.out, /^discord is on: Talk to your agent from Discord\n {2}bot @pi_test_bot answers\n {2}owner set; 1 allowed$/m);
+	assert.match((await phone(["ext", "discord", "who"])).out, new RegExp(`Allowed: ${owner.id}\nOwner: ${owner.id}`));
+	assert.match((await phone(["ext", "discord", "allow", "4242"])).out, /^Allowed: \d+, 4242 \(it applies at once\)$/m);
+	assert.match((await phone(["ext", "discord", "deny", "4242"])).out, new RegExp(`^Allowed: ${owner.id} \\(it applies at once\\)$`, "m"));
+	assert.equal((await phone(["ext", "discord", "allow"])).out, "Say whom: /ext discord allow <the id of a Discord user or server channel> (/ext discord who lists who wrote)\n");
+	assert.equal((await phone(["ext", "discord", "owner", "4242"])).out, "The owner is changed at the machine only: pp channel discord owner <id>\n");
+	assert.match((await phone(["ext", "discord", "deny", owner.id])).out, /^That is you, this bot's owner: taken out, you could not come back from here\./);
+	assert.deepEqual(JSON.parse(fs.readFileSync(path.join(STATE(), "allow.json"), "utf8")).allow, [owner.id], "the owner is still let in");
+	assert.equal(fs.readFileSync(path.join(STATE(), "owner"), "utf8").trim(), owner.id);
+	assert.equal((await phone(["ext", "discord", "dance"])).out, 'Discord has no command "dance": /ext discord who, /ext discord allow <id>, /ext discord deny <id>\n');
 	const off = await t.cli("ext", "off", "main", "discord");
 	assert.equal(off.code, 0, off.stderr);
 	assert.deepEqual(settings().channels.discord, { enabled: false });

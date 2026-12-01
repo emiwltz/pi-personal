@@ -112,6 +112,7 @@ It receives these environment variables:
 | `login <provider>` | store an API key for a provider: the key on standard input |
 | `secret set <name>` | store a secret for the agent's channels: the value on standard input |
 | `ext [on\|off <name>]` | its extensions, on or off; turn one on (with what it needs) or off. When what pi loads changes, the agent restarts at once; a channel cannot turn itself off |
+| `ext <name> [words...]` | how one extension is (its line and its check's lines); with words, one of its program's own commands, while it is on: no input, at most 20 seconds, its standard output only (`setup` refused) |
 | `help` | the list |
 
 Everything after `--` is taken as it is: a word that looks like an option (`--help`) is a word. `answer` joins the words after the question's id with one space: pass the text as one word to keep its line breaks. Anything else is refused with the list (exit code 2); exit code 1 is a failure, said in one line. For `interrupt` and `answer`, set `PI_PERSONAL_REMOTE_ID` to your own id for the request (Telegram: `tg-<update_id>`): a request you fetch twice is then done once. Which person may pilot the agent is yours to decide: the core does not check. Obey only the owner, as your channel knows them, in a message of their own (not forwarded), and pass nothing of it to the agent.

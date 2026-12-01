@@ -137,9 +137,11 @@ export function checkModel(model: string, cwd: string): { ok: boolean; warning?:
 	return { ok: false, error: (/Error: ([^\n]*)/.exec(out)?.[1] ?? out.split("\n").find((l) => l.trim()) ?? "pi did not start").trim() };
 }
 
-/** Does this in-agent extension load? Starts pi with it alone, without a model, a session or a screen. */
+/** Does this in-agent extension (by name, or a shipped one by its folder) load? Starts pi with it alone, without a
+ * model, a session or a screen. */
 export function checkExtension(agent: Agent, name: string): { ok: true } | { ok: false; error: string } {
-	if (!fs.existsSync(extensionPath(agent, name))) return { ok: false, error: `${extensionPath(agent, name)} does not exist` };
+	const where = path.isAbsolute(name) ? name : extensionPath(agent, name);
+	if (!fs.existsSync(where)) return { ok: false, error: `${where} does not exist` };
 	const r = dryStart(agent, { only: [name] });
 	return r.ok ? { ok: true } : { ok: false, error: r.error };
 }

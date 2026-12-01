@@ -174,7 +174,7 @@ test("status, model and thinking without a value, and help: short plain answers;
 	assert.match((await t.cli("thinking", "main")).stdout, /^not set: [^\n]*\n$/, "at the machine, no such line");
 	const h = await pilot(["help"]);
 	assert.equal(h.code, 0);
-	for (const w of ["interrupt", "answer <id> <text...>", "new", "model [provider/id]", "thinking [level]", "status", "restart", "login <provider>", "secret set <name>", "ext [on|off <name>]", "help"]) assert.ok(h.stdout.includes(`  ${w} `), w);
+	for (const w of ["interrupt", "answer <id> <text...>", "new", "model [provider/id]", "thinking [level]", "status", "restart", "login <provider>", "secret set <name>", "ext [on|off <name>]", "ext <name> [words...]", "help"]) assert.ok(h.stdout.includes(`  ${w} `), w);
 });
 
 test("what a channel is told names no command to type at the machine", async () => {
@@ -237,7 +237,7 @@ test("restart, model, thinking and new restart the agent's terminal only; the ch
 	assert.match(ok.stdout, /echo: still there\?/);
 });
 
-test("ext is on the list; the kit's former door is gone; one of pi's own turned off and on from the phone applies at once", async () => {
+test("ext is on the list; the kit's former door is gone; one of pi's own turned off and on from the phone applies at once, and alone says how it is", async () => {
 	const help = await pilot(["help"]);
 	assert.match(help.stdout, /^ {2}ext \[on\|off <name>\] {5}its extensions, on or off; turn one on or off$/m);
 	const kit = await pilot(["kit", "list"]);
@@ -255,4 +255,11 @@ test("ext is on the list; the kit's former door is gone; one of pi's own turned 
 		assert.ok(port.events(P(), from).events.some((e) => e.type === "restarted" && !e.channel), verb);
 	}
 	assert.match((await pilot(["ext"])).stdout, /^on {3}asker {2}extension$/m);
+	// One of pi's own, alone: its line; it has no words of its own.
+	const one = await pilot(["ext", "asker"]);
+	assert.equal(one.code, 0, one.stderr);
+	assert.equal(one.stdout, "asker is on: extension\n");
+	const words = await pilot(["ext", "asker", "go"]);
+	assert.equal(words.code, 2);
+	assert.equal(words.stderr, "asker has no commands of its own: only on and off\n");
 });

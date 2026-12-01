@@ -9,7 +9,7 @@ import { closeFences, toHtml } from "../channels/telegram/format.ts";
 import { findToken, senderOf, split } from "../channels/telegram/telegram.ts";
 import * as port from "../core/port.ts";
 import { type FakeTelegram, fakeTelegram } from "./fake-telegram.ts";
-import { ASKER, type Env, ROOT, setup, sleep } from "./helpers.ts";
+import { ASKER, type Env, installation, ROOT, setup, sleep } from "./helpers.ts";
 
 let t: Env;
 let tg: FakeTelegram;
@@ -423,7 +423,7 @@ test("each command from the owner is obeyed and never reaches the agent; other t
 	assert.equal(await replyTo(dm(OWNER, { text: "/status" })), "📊 main is idle\nModel: fake/echo-1\nTelegram: running");
 	assert.match(await replyTo(dm(OWNER, { text: "/model@pi_personal_test_bot" })), /^🧠 Model: fake\/echo-1\nTap to change it:$/);
 	assert.match(await replyTo(dm(OWNER, { text: "/thinking" })), /^💭 Thinking: not set \(/);
-	assert.match(await replyTo(dm(OWNER, { text: "/ext" })), /^🧰 Extensions \(\/ext on name, \/ext off name\)\n/);
+	assert.match(await replyTo(dm(OWNER, { text: "/ext" })), /^🧰 Extensions \(\/ext on name, \/ext off name; \/ext name: how one is\)\n/);
 	assert.match(await replyTo(dm(OWNER, { text: "/ext on nothing-of-that-name" })), /^⚠️ main has no extension "nothing-of-that-name"/);
 	const stop = dm(OWNER, { text: "/stop" });
 	assert.equal(await replyTo(stop), "⏹ Nothing was running");
@@ -655,4 +655,22 @@ test("an owner's command that runs too long is stopped: the chat goes on and it 
 		}
 	};
 	await until(() => state() === "" || state().startsWith("Z"), 10_000);
+});
+
+// Last: the channel's commands go to an installation with an extension that ships (the example).
+test("an extension through /ext: how it is, off and on, and what its own command answers, in the chat's own form", async () => {
+	const inst = installation(t, [path.join(ROOT, "test", "kit", "example")], "words");
+	const remote = [process.execPath, path.join(inst.root, "core", "cli.ts"), "--home", t.home, "remote", "main", "--"];
+	const file = path.join(folder(), "pi-personal.json");
+	const settings = JSON.parse(fs.readFileSync(file, "utf8"));
+	settings.channels.telegram.command = ["env", `PI_PERSONAL_REMOTE=${JSON.stringify(remote)}`, process.execPath, path.join(ROOT, "channels", "telegram", "telegram.ts")];
+	fs.writeFileSync(file, JSON.stringify(settings, null, 2));
+	assert.equal((await t.cli("restart", "main")).code, 0);
+	assert.equal(await replyTo(dm(OWNER, { text: "/ext example" })), "🧰 Example is off: An example: your agent can say a word you chose\n  turn it on: /ext on example");
+	assert.match(await replyTo(dm(OWNER, { text: "/ext example dance" })), /^⚠️ example is off: turn it on first with \/ext on example/);
+	assert.equal((await inst.cli(["secret", "set", "main", "example-word"], { input: "a-word\n" })).code, 0);
+	assert.match(await replyTo(dm(OWNER, { text: "/ext on example" }), 120_000), /^🧰 Example is on: An example: your agent can say a word you chose\n {2}ask your agent to say the word\nmain: restarted to load it; pi is ready$/);
+	assert.equal(await replyTo(dm(OWNER, { text: "/ext example" })), "🧰 Example is on: An example: your agent can say a word you chose\n  the word is stored\n  ask your agent to say the word");
+	assert.equal(await replyTo(dm(OWNER, { text: "/ext example dance" })), '⚠️ The example has no command "dance": /ext example says how it is');
+	assert.equal((await inst.cli(["ext", "off", "main", "example"])).code, 0);
 });

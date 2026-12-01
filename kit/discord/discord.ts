@@ -509,7 +509,7 @@ const HELP = [
 	"!restart — restart it",
 	"!model `[provider/id]` — its model",
 	"!thinking `[level]` — how much it thinks",
-	"!ext `[on|off name]` — its extensions",
+	"!ext `[on|off name]` — its extensions; `!ext name` says how one is, and takes its own commands",
 	"!answer `id text` — answer a question in your own words",
 	"",
 	"A question from the agent comes with buttons to answer it. Anything else goes to the agent.",
@@ -551,7 +551,7 @@ async function obey(m: any, c: { word: string; rest: string }): Promise<void> {
 		return void (await say(`${ICON[c.word]} ${now}\nTo change it: !${c.word} ${c.word === "model" ? "provider/id" : `level${choose ? ` (${choose[1].split(" ").join(", ")})` : ""}`}`));
 	}
 	// The list keeps its lines as they are, under a title that says how to change one.
-	if (c.word === "ext" && !c.rest && !said.startsWith("⚠️")) return void (await say(`${ICON.ext} Extensions (!ext on name, !ext off name)\n${said}`));
+	if (c.word === "ext" && !c.rest && !said.startsWith("⚠️")) return void (await say(`${ICON.ext} Extensions (!ext on name, !ext off name; !ext name: how one is)\n${said}`));
 	await say(shown(c.word, said));
 }
 
@@ -590,7 +590,9 @@ function remote(words: string[], id: string): Promise<string> {
 		});
 		child.on("close", (code) => {
 			clearTimeout(timer);
-			const said = out.trim().slice(0, 1900);
+			// Discord shows 2,000 characters: what is longer is cut at a line, and says so.
+			const all = out.trim();
+			const said = all.length > 1900 ? `${all.slice(0, Math.max(all.lastIndexOf("\n", 1890), 1)).trimEnd()}\n…` : all;
 			resolve(code ? `⚠️ ${said || `It failed (exit code ${code}).`}` : said || "Done.");
 		});
 	});
@@ -630,12 +632,12 @@ async function tapped(d: any): Promise<void> {
 			saveState();
 			await sendOne(b, "You can talk to me now: write your message again.", c);
 		} else if (b && c && kind === "server" && guests()?.includes(b)) await sendOne(b, "You can talk to me now: mention me again.", c); // not in a channel taken off the list meanwhile
-	} else if (word === "ignore" && a) outcome = `ignored: I will not ask about them again. To let them in later, at the machine: pp channel discord allow ${a}`;
+	} else if (word === "ignore" && a) outcome = `ignored: I will not ask about them again. To let them in later: !ext discord allow ${a}`;
 	else if (word === "yes" && a) {
 		writeGuests([...new Set([...list, a])]);
 		handled(a, String(d.id), true); // served from this tap on: the mentions before it were already declined
 		outcome = "yes: I answer there now. Everyone there reads my answers, and what I know may be said there";
-	} else if (word === "no" && a) outcome = `no: I stay silent there. To change that later, at the machine: pp channel discord allow ${a}`;
+	} else if (word === "no" && a) outcome = `no: I stay silent there. To change that later: !ext discord allow ${a}`;
 	else return;
 	await api("PATCH", `/channels/${ch}/messages/${msg.id}`, { content: closedCard(String(msg.content ?? ""), outcome), components: [] }).catch((err) => log(`a question could not be closed: ${(err as Error).message}`));
 }
@@ -737,10 +739,18 @@ function sentIn(ch: string): void {
 
 /** Send one piece, Markdown as it is (Discord shows it), quoting `replyTo`, mentioning nobody. Its id, or undefined
  * when Discord refused it (logged; it is not tried again). */
+/** Commands are said with "!" here (Discord keeps "/" for its own): a line written for every channel, by the core or
+ * by an extension ("send /ext voice here"), names them the way they are typed in this chat. Not in a path, not in code. */
+export const ours = (text: string): string =>
+	text
+		.split(/(```[\s\S]*?```|`[^`\n]*`)/)
+		.map((part, i) => (i % 2 ? part : part.replace(/(?<![\w/`.~])\/(stop|new|status|restart|model|thinking|ext|answer|help)(?![\w/]|[-.]\w)/g, "!$1")))
+		.join("");
+
 async function sendOne(ch: string, text: string, replyTo?: string, rows?: [string, string][][]): Promise<string | undefined> {
 	const components = rows?.map((row) => ({ type: 1, components: row.map(([label, id]) => ({ type: 2, style: 2, label: label.slice(0, 80), custom_id: id })) }));
 	try {
-		const sent = await api("POST", `/channels/${ch}/messages`, { content: text, allowed_mentions: { parse: [] }, ...quote(replyTo), ...(components ? { components } : {}) });
+		const sent = await api("POST", `/channels/${ch}/messages`, { content: ours(text), allowed_mentions: { parse: [] }, ...quote(replyTo), ...(components ? { components } : {}) });
 		sentIn(ch);
 		return String(sent?.id ?? "");
 	} catch (err) {
@@ -1002,6 +1012,13 @@ async function check(): Promise<void> {
 
 async function main(args: string[]): Promise<void> {
 	const [cmd, arg] = args;
+	// Asked from a phone (/ext discord <words>): refusals are plain lines on standard output, in phone words.
+	const phone = !!process.env.PI_PERSONAL_REMOTE_ID;
+	const refuse = (atMachine: string, onPhone: string): never => {
+		if (!phone) throw new Error(atMachine);
+		console.log(onPhone);
+		process.exit(2);
+	};
 	if (cmd === "check") return check();
 	if (cmd === "setup") process.exit(3); // nothing to ask at a terminal: the check's FAIL line says what to do
 	if (cmd === "who") {
@@ -1013,9 +1030,11 @@ async function main(args: string[]): Promise<void> {
 		return;
 	}
 	if (cmd === "allow" || cmd === "deny") {
-		if (!arg || !/^\d+$/.test(arg)) throw new Error(`usage: pp channel <agent> ${NAME} ${cmd} <Discord user or server channel id>`);
+		if (!arg || !/^\d+$/.test(arg)) refuse(`usage: pp channel <agent> ${NAME} ${cmd} <Discord user or server channel id>`, `Say whom: /ext ${NAME} ${cmd} <the id of a Discord user or server channel> (/ext ${NAME} who lists who wrote)`);
+		// From a chat the owner cannot take themselves out: nothing there could bring them back.
+		if (phone && cmd === "deny" && arg === owner()) refuse("", `That is you, this bot's owner: taken out, you could not come back from here. At the machine if you mean it: pp channel ${NAME} deny ${arg}`);
 		const now = guests();
-		if (!now) throw new Error(`the guest list ${allowFile()} cannot be read; fix or delete it first`);
+		if (!now) return refuse(`the guest list ${allowFile()} cannot be read; fix or delete it first`, "The guest list cannot be read: fix or delete it at the machine");
 		const ids = writeGuests(cmd === "allow" ? [...new Set([...now, arg])] : now.filter((i) => i !== arg));
 		console.log(`Allowed: ${ids.join(", ") || "nobody"} (it applies at once)`);
 		return;
@@ -1025,13 +1044,15 @@ async function main(args: string[]): Promise<void> {
 			console.log(`Owner: ${owner() ?? "nobody yet"}`);
 			return;
 		}
+		// Who owns the bot is not changed from a chat: an account that was taken over would hand it away.
+		if (phone) refuse("", `The owner is changed at the machine only: pp channel ${NAME} owner <id>`);
 		if (!/^\d+$/.test(arg)) throw new Error(`usage: pp channel <agent> ${NAME} owner <Discord user id>`);
 		if (!guests()?.includes(arg)) throw new Error(`${arg} is not on the guest list: allow it first (pp channel ${env("AGENT")} ${NAME} allow ${arg})`);
 		setOwner(arg);
 		console.log(`Owner: ${arg} (it applies at once)`);
 		return;
 	}
-	if (cmd) throw new Error(`unknown command "${cmd}": use check, who, allow <id>, deny <id> or owner [<id>]`);
+	if (cmd) refuse(`unknown command "${cmd}": use check, who, allow <id>, deny <id> or owner [<id>]`, `Discord has no command "${cmd.slice(0, 30)}": /ext ${NAME} who, /ext ${NAME} allow <id>, /ext ${NAME} deny <id>`);
 	if (!readToken()) {
 		log(`no bot token: store it with "pp secret set ${env("AGENT")} discord-token" (it is read from standard input)`);
 		process.exit(2);

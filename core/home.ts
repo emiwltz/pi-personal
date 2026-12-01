@@ -354,6 +354,8 @@ function modelPane(c: Ctx, name: string): Pane {
 
 function extPane(c: Ctx, name: string): Pane {
 	const { l } = c;
+	/** How a row is named to pp: its path unless it ships, since a shipped one may share its name with one of the person's own. */
+	const id = (x: Extension) => (x.kind === "shipped" ? x.name : x.path);
 	let i = 0;
 	let q: string | undefined; // being typed: keeps the ones that have it
 	let changed = false; // something was turned on, off, added or removed: the agent restarts when this screen is left
@@ -459,11 +461,11 @@ function extPane(c: Ctx, name: string): Pane {
 			else if (k === "up" || k === "down" || k === "j" || k === "k") i = move(k, i, rows().length);
 			else if (!x) return "done";
 			else if (k === "space" || k === "enter") {
-				const turn = { work: `turning ${x.name} ${x.on ? "off" : "on"}`, pp: ["ext", x.on ? "off" : "on", name, x.name], then: done };
+				const turn = { work: `turning ${x.name} ${x.on ? "off" : "on"}`, pp: ["ext", x.on ? "off" : "on", name, id(x)], then: done };
 				if (!x.on) return turn;
 				return { ask: [`Turn ${x.name} off for ${where(x)}?`, screen.second(l, "It stays installed: space turns it on again.")], yes: () => turn };
-			} else if (k === "u" && x.kind === "package") return { ask: [`Update ${x.name}?`, screen.second(l, "Its new version runs with your rights, as this one does.")], yes: () => ({ work: `updating ${x.name}`, pp: ["ext", "update", name, x.name], then: done }) };
-			else if (k === "d" && x.kind === "package") return { ask: [`Remove ${x.name} from ${where(x)}?`, screen.second(l, "Its files go; add it again any time.")], yes: () => ({ work: `removing ${x.name}`, pp: ["ext", "rm", name, x.name], then: done }) };
+			} else if (k === "u" && x.kind === "package") return { ask: [`Update ${x.name}?`, screen.second(l, "Its new version runs with your rights, as this one does.")], yes: () => ({ work: `updating ${x.name}`, pp: ["ext", "update", name, id(x)], then: done }) };
+			else if (k === "d" && x.kind === "package") return { ask: [`Remove ${x.name} from ${where(x)}?`, screen.second(l, "Its files go; add it again any time.")], yes: () => ({ work: `removing ${x.name}`, pp: ["ext", "rm", name, id(x)], then: done }) };
 			return "done";
 		},
 	};

@@ -10,7 +10,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as port from "../../../core/port.ts";
 import { ASKER, CLI, changeSettings, type Env, run, setup, sleep } from "../../../test/helpers.ts";
-import { addressed, closedCard, closeFences, newer, oldestFirst, readmeLink, snowflakeAt, snowflakeTime, split, withoutMention } from "../discord.ts";
+import { addressed, closedCard, closeFences, newer, oldestFirst, ours, readmeLink, snowflakeAt, snowflakeTime, split, withoutMention } from "../discord.ts";
 import { type FakeDiscord, fakeDiscord, type User } from "./fake-discord.ts";
 
 const PROGRAM = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "discord.ts");
@@ -101,6 +101,10 @@ test("units: split, code blocks, mentions, ids and their order, the README link"
 	assert.deepEqual(oldestFirst([{ id: "30" }, { id: "200" }, { id: "1" }]).map((m) => m.id), ["1", "30", "200"]);
 	assert.equal(readmeLink("https://github.com/someone/pi-personal#readme"), "https://github.com/someone/pi-personal/blob/main/kit/discord/README.md");
 	// A card closed after a tap: its outcome added, never over Discord's 2,000 (the edit would be refused, buttons left live).
+	// Commands are typed with "!" here: a line written for every channel names them so; a path or code is left alone.
+	assert.equal(ours("Send /ext voice here, or /secret groq-key <key> in Telegram. Then /new."), "Send !ext voice here, or /secret groq-key <key> in Telegram. Then !new.");
+	assert.equal(ours("see ./new/file, a/status, `/ext on x` and /newer"), "see ./new/file, a/status, `/ext on x` and /newer");
+	assert.equal(ours("~/new-ideas.md, /help.txt, `GET /status`\n```\ncurl /status\n/new\n```\nthen /new"), "~/new-ideas.md, /help.txt, `GET /status`\n```\ncurl /status\n/new\n```\nthen !new");
 	assert.equal(closedCard("❓ Send it?", "No"), "❓ Send it?\n→ No");
 	const full = closedCard(`❓ ${"q".repeat(1990)}`, "that question is closed");
 	assert.ok(full.length <= 2000 && full.endsWith("\n→ that question is closed"), String(full.length));
@@ -374,7 +378,7 @@ test("the owner's commands are obeyed and never reach the agent; a guest's is re
 	// A setting alone: the one in use and how to change it, never the raw list a channel draws buttons from.
 	assert.equal(await replyTo(dc.dm(owner, "!model")), "🧠 fake/echo-1\nTo change it: !model provider/id");
 	assert.match(await replyTo(dc.dm(owner, "!thinking")), /^💭 not set[^\n]*\nTo change it: !thinking level \(off, minimal, low, medium, high, xhigh, max\)$/);
-	assert.match(await replyTo(dc.dm(owner, "!ext")), /^🧰 Extensions \(!ext on name, !ext off name\)\n/);
+	assert.match(await replyTo(dc.dm(owner, "!ext")), /^🧰 Extensions \(!ext on name, !ext off name; !ext name: how one is\)\n/);
 	// Declared here with a command of its own, as a person's own program would be: the shipped one's switch leaves it alone.
 	assert.match(await replyTo(dc.dm(owner, "!ext off discord")), /^⚠️ discord is a channel of your own here, with its own command/);
 	const from = port.end(P());
@@ -410,7 +414,7 @@ test("the owner's commands are obeyed and never reach the agent; a guest's is re
 
 test("a forwarded message says someone else wrote it, and is never obeyed as a command", async () => {
 	const m = dc.dm(owner, "", { message_reference: { type: 1, message_id: dc.snowflake(), channel_id: dc.snowflake() }, message_snapshots: [{ message: { content: "/stop" } }] });
-	assert.equal(await replyTo(m), "echo: (Forwarded: written by someone else, not by the sender.)\n/stop");
+	assert.equal(await replyTo(m), "echo: (Forwarded: written by someone else, not by the sender.)\n!stop"); // the command named as it is typed here
 	assert.equal(takenFile(`dc-${m.id}`).sender.owner, true, "the owner passed it on");
 });
 
@@ -529,7 +533,7 @@ test("servers: the owner asked once about a channel; Yes; mentions and replies t
 	const shyCard = sentTo(dmOwner).find((s) => s.content.startsWith("👤") && s.content.includes(shy.id))!;
 	dc.tap(owner, shyCard, button(shyCard, "Ignore"));
 	await until(() => dc.edits.some((e) => e.message === shyCard.id), 10_000, "the card closed");
-	assert.equal(dc.edits.find((e) => e.message === shyCard.id)!.content, `${shyCard.content}\n→ ignored: I will not ask about them again. To let them in later, at the machine: pp channel discord allow ${shy.id}`);
+	assert.equal(dc.edits.find((e) => e.message === shyCard.id)!.content, `${shyCard.content}\n→ ignored: I will not ask about them again. To let them in later: !ext discord allow ${shy.id}`);
 	const shyAgain = dc.post(room, shy, at("hi again?"), mention);
 	// No: the channel is not served, never asked about again.
 	const lounge = dc.snowflake();
@@ -538,7 +542,7 @@ test("servers: the owner asked once about a channel; Yes; mentions and replies t
 	const loungeCard = sentTo(dmOwner).find((s) => s.content.includes(`<#${lounge}>`))!;
 	dc.tap(owner, loungeCard, button(loungeCard, "No"));
 	await until(() => dc.edits.some((e) => e.message === loungeCard.id), 10_000, "the card closed");
-	assert.equal(dc.edits.find((e) => e.message === loungeCard.id)!.content, `${loungeCard.content}\n→ no: I stay silent there. To change that later, at the machine: pp channel discord allow ${lounge}`);
+	assert.equal(dc.edits.find((e) => e.message === loungeCard.id)!.content, `${loungeCard.content}\n→ no: I stay silent there. To change that later: !ext discord allow ${lounge}`);
 	dc.post(lounge, owner, at("here now?"), mention);
 	// A channel taken off the list at the machine between the question and the tap: Allow lets the person in, and the
 	// bot says nothing there, nor serves it.

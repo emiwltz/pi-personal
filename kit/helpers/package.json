@@ -1,0 +1,12 @@
+{
+	"name": "helpers",
+	"private": true,
+	"type": "module",
+	"description": "Your agent opens working sessions for long work, and stays free to talk",
+	"pi": {
+		"extensions": ["./extension.ts"]
+	},
+	"pi-personal": {
+		"suggested": true
+	}
+}

@@ -1,0 +1,8 @@
+{
+	"name": "memory",
+	"private": true,
+	"type": "module",
+	"description": "Your agent remembers you, in notes you can read, in your Obsidian vault if you like",
+	"pi": { "extensions": ["./extension.ts"] },
+	"pi-personal": { "suggested": true }
+}
